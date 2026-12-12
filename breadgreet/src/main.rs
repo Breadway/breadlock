@@ -19,6 +19,8 @@ enum Stage {
     /// Waiting for a username typed into `entry`: only reached when user
     /// enumeration is off or found nothing (see [`App::typed_mode`]).
     Username,
+    /// PAM is waiting for the user to choose password or face sign-in.
+    Method,
     /// greetd/PAM asked a question; `entry` holds the answer (masking is
     /// applied imperatively on the entry widget when the prompt arrives).
     Prompt,
@@ -35,9 +37,8 @@ enum AppInput {
     ClockTick,
     /// Enter pressed in the entry: behavior depends on `Stage`.
     Submit,
-    Outcome(Outcome),
-    Error(String),
-    SessionStarted,
+    ChooseFace,
+    Greetd(u64, greetd::Event),
     /// Picker changed; `u32::MAX` (`INVALID_LIST_POSITION`) is ignored.
     SessionSelected(u32),
     /// User picker changed (multi-user auto mode); restart auth for that user.
@@ -54,6 +55,7 @@ struct App {
     date_lbl: gtk4::Label,
     status_lbl: gtk4::Label,
     entry: gtk4::Entry,
+    face_button: gtk4::Button,
     card: gtk4::Box,
     spinner: gtk4::Box,
     stage: Stage,
@@ -71,7 +73,11 @@ struct App {
     /// Last status line was a PAM Info/Error: keep it when the next
     /// Secret/Visible prompt arrives.
     pam_status_held: bool,
-    cmd_tx: mpsc::UnboundedSender<greetd::Command>,
+    /// While PAM switches from method selection to its first password prompt,
+    /// keep the submitted text in the disabled, masked entry.
+    password_submitted: bool,
+    attempt: u64,
+    cmd_tx: mpsc::UnboundedSender<greetd::RequestForAttempt>,
 }
 
 #[relm4::component]
@@ -185,6 +191,14 @@ impl SimpleComponent for App {
             entry.connect_activate(move |_| sender.input(AppInput::Submit));
         }
 
+        let face_button = gtk4::Button::with_label("Use face unlock");
+        face_button.add_css_class("login-face");
+        face_button.set_visible(false);
+        {
+            let sender = sender.clone();
+            face_button.connect_clicked(move |_| sender.input(AppInput::ChooseFace));
+        }
+
         let status_lbl = gtk4::Label::new(None);
         status_lbl.add_css_class("login-status");
 
@@ -276,6 +290,7 @@ impl SimpleComponent for App {
             card.append(w);
         }
         card.append(&entry);
+        card.append(&face_button);
         card.append(&status_lbl);
         card.append(&spinner);
         card.append(&session_widget);
@@ -360,6 +375,7 @@ impl SimpleComponent for App {
             date_lbl,
             status_lbl,
             entry,
+            face_button,
             card,
             spinner,
             // Auto mode opens in `Working`; the greeter is already waiting on
@@ -377,6 +393,8 @@ impl SimpleComponent for App {
             clock_format: config.appearance.clock.format.clone(),
             date_format: config.appearance.clock.date_format.clone(),
             pam_status_held: false,
+            password_submitted: false,
+            attempt: 0,
             cmd_tx,
         };
         model
@@ -400,16 +418,19 @@ impl SimpleComponent for App {
                 }
             }
             AppInput::Submit => self.handle_submit(),
-            AppInput::Outcome(Outcome::Success) => self.start_session(),
-            AppInput::Outcome(Outcome::Prompt(prompt)) => self.handle_prompt(prompt),
-            AppInput::Error(description) => self.show_error(&description),
-            AppInput::SessionStarted => {
-                // greetd waits for this process to exit before exec'ing the
-                // session (cage + gtkgreet/tuigreet all quit here).
-                self.status_lbl.set_label("Starting session…");
-                relm4::main_application().quit();
-                std::process::exit(0);
-            }
+            AppInput::ChooseFace => self.choose_face(),
+            AppInput::Greetd(attempt, event) if attempt == self.attempt => match event {
+                greetd::Event::Outcome(Outcome::Success) => self.start_session(),
+                greetd::Event::Outcome(Outcome::Prompt(prompt)) => self.handle_prompt(prompt),
+                greetd::Event::Error(description) => self.show_error(&description),
+                greetd::Event::SessionStarted => {
+                    // greetd waits for this process to exit before exec'ing the session.
+                    self.status_lbl.set_label("Starting session…");
+                    relm4::main_application().quit();
+                    std::process::exit(0);
+                }
+            },
+            AppInput::Greetd(..) => {}
             AppInput::SessionSelected(idx) => {
                 let idx = idx as usize;
                 if idx < self.sessions.len() {
@@ -428,6 +449,8 @@ impl SimpleComponent for App {
             }
             AppInput::Cancel => self.cancel_auth(),
         }
+        self.face_button
+            .set_visible(matches!(self.stage, Stage::Method));
         self.sync_busy();
     }
 }
@@ -464,18 +487,17 @@ impl App {
         if matches!(self.stage, Stage::Working | Stage::Starting) {
             return;
         }
-        let text = self.entry.text().to_string();
-
         match &self.stage {
             Stage::Username => {
                 if self.sessions.is_empty() {
                     self.show_error("No session found: cannot log in");
                     return;
                 }
-                if text.is_empty() {
+                let username = self.entry.text().to_string();
+                if username.is_empty() {
                     return;
                 }
-                self.username = text;
+                self.username = username;
                 self.entry.set_text("");
                 self.entry.set_sensitive(false);
                 self.stage = Stage::Working;
@@ -485,17 +507,39 @@ impl App {
                 self.dispatch(greetd::Command::CreateSession(self.username.clone()));
             }
             Stage::Prompt => {
+                let text = self.entry.text().to_string();
                 self.entry.set_text("");
                 self.entry.set_sensitive(false);
                 self.stage = Stage::Working;
                 self.dispatch(greetd::Command::Respond(prompt_answer(text)));
             }
+            Stage::Method => {
+                self.password_submitted = true;
+                self.choose_method("password");
+            }
             Stage::Working | Stage::Starting => {}
         }
     }
 
+    fn choose_face(&mut self) {
+        if matches!(self.stage, Stage::Method) {
+            self.entry.set_text("");
+            self.choose_method("face");
+        }
+    }
+
+    fn choose_method(&mut self, method: &str) {
+        self.entry.set_sensitive(false);
+        self.stage = Stage::Working;
+        self.dispatch(greetd::Command::Respond(Some(method.into())));
+    }
+
     fn handle_prompt(&mut self, prompt: AuthPrompt) {
         match prompt {
+            AuthPrompt::SignInMethod => {
+                self.show_auth_entry("Password", false);
+                self.stage = Stage::Method;
+            }
             AuthPrompt::Info(message) => {
                 self.status_lbl.remove_css_class("error");
                 self.status_lbl.set_label(&message);
@@ -509,7 +553,16 @@ impl App {
                 self.pam_status_held = true;
                 self.dispatch(greetd::Command::Respond(None));
             }
-            AuthPrompt::Visible(message) => self.show_auth_entry(&message, true),
+            AuthPrompt::Visible(message) => {
+                self.entry.set_text("");
+                self.password_submitted = false;
+                self.show_auth_entry(&message, true);
+            }
+            AuthPrompt::Secret(_) if self.password_submitted => {
+                self.password_submitted = false;
+                self.stage = Stage::Prompt;
+                self.handle_submit();
+            }
             AuthPrompt::Secret(message) => self.show_auth_entry(&message, false),
         }
     }
@@ -544,6 +597,8 @@ impl App {
         };
         self.status_lbl.remove_css_class("error");
         self.status_lbl.set_label("Starting session…");
+        self.password_submitted = false;
+        self.entry.set_text("");
         self.entry.set_sensitive(false);
         self.stage = Stage::Starting;
         self.dispatch(greetd::Command::StartSession { cmd, env });
@@ -566,11 +621,13 @@ impl App {
         self.status_lbl.set_label("");
         self.status_lbl.remove_css_class("error");
         self.pam_status_held = false;
+        self.password_submitted = false;
         self.entry.set_text("");
         self.entry.set_sensitive(false);
         self.entry.set_placeholder_text(Some("Password"));
         self.stage = Stage::Working;
-        let _ = self.cmd_tx.send(greetd::Command::CancelSession);
+        self.attempt = self.attempt.wrapping_add(1);
+        self.dispatch(greetd::Command::CancelSession);
         self.dispatch(greetd::Command::CreateSession(self.username.clone()));
     }
 
@@ -580,7 +637,7 @@ impl App {
             Stage::Username => {
                 self.entry.set_text("");
             }
-            Stage::Prompt | Stage::Working => {
+            Stage::Method | Stage::Prompt | Stage::Working => {
                 self.status_lbl.set_label("");
                 self.status_lbl.remove_css_class("error");
                 // `reset_auth` dispatches the CancelSession itself, so we don't
@@ -591,9 +648,18 @@ impl App {
     }
 
     fn dispatch(&mut self, cmd: greetd::Command) {
-        if self.cmd_tx.send(cmd).is_err() {
+        if !self.send(cmd) {
             self.show_error("Cannot reach greetd");
         }
+    }
+
+    fn send(&self, command: greetd::Command) -> bool {
+        self.cmd_tx
+            .send(greetd::RequestForAttempt {
+                attempt: self.attempt,
+                command,
+            })
+            .is_ok()
     }
 
     fn show_error(&mut self, description: &str) {
@@ -617,10 +683,12 @@ impl App {
         self.entry.set_text("");
         self.entry.set_visibility(true);
         self.pam_status_held = false;
+        self.password_submitted = false;
+        self.attempt = self.attempt.wrapping_add(1);
 
         // On a broken channel set the failure label directly rather than
         // recursing through `show_error` (which calls back here forever).
-        let channel_ok = self.cmd_tx.send(greetd::Command::CancelSession).is_ok();
+        let channel_ok = self.send(greetd::Command::CancelSession);
         if !channel_ok {
             self.status_lbl.set_label("Cannot reach greetd");
             self.status_lbl.add_css_class("error");
@@ -647,9 +715,7 @@ impl App {
             self.entry.set_sensitive(false);
             self.stage = Stage::Working;
             if channel_ok && !self.sessions.is_empty() {
-                let _ = self
-                    .cmd_tx
-                    .send(greetd::Command::CreateSession(self.username.clone()));
+                self.send(greetd::Command::CreateSession(self.username.clone()));
             }
         }
     }
@@ -738,18 +804,13 @@ fn setup_wallpaper(
 /// UI's [`greetd::Command`]s into greetd IPC round-trips, forwarding each
 /// outcome back as an [`AppInput`].
 fn spawn_greetd_actor(
-    cmd_rx: mpsc::UnboundedReceiver<greetd::Command>,
+    cmd_rx: mpsc::UnboundedReceiver<greetd::RequestForAttempt>,
     sender: ComponentSender<App>,
 ) {
     let input = sender.input_sender().clone();
     relm4::spawn(async move {
-        greetd::run_actor(cmd_rx, move |event| {
-            let msg = match event {
-                greetd::Event::Outcome(outcome) => AppInput::Outcome(outcome),
-                greetd::Event::Error(description) => AppInput::Error(description),
-                greetd::Event::SessionStarted => AppInput::SessionStarted,
-            };
-            let _ = input.send(msg);
+        greetd::run_actor(cmd_rx, move |attempt, event| {
+            let _ = input.send(AppInput::Greetd(attempt, event));
         })
         .await;
     });

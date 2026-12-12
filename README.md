@@ -55,6 +55,36 @@ Copy [`breadlock.example.toml`](breadlock.example.toml) to `~/.config/breadlock/
 
 `breadlock.toml`'s `[status]` table (both flags default on) shows now-playing (MPRIS) and battery (upower) as a small line under the clock. Polled on a background thread; degrades silently if D-Bus or the service is missing.
 
+### Face sign-in in breadgreet
+
+With the optional greetd PAM integration enabled, select an account (or
+enter its username), then click **Use face unlock**. The camera stays off
+until you click the button. You can instead type your password and press
+Enter as usual. A missed or unavailable scan returns to the password
+prompt without recording a wrong password. Escape cancels sign-in: any
+result from the cancelled scan is ignored.
+
+1. Install a native Howdy PAM build (`pam_howdy.so`), configure the IR
+   camera, and enroll the account. Reuse an existing Howdy enrollment if
+   you already use face unlock. Set `workaround = off` and disable both
+   snapshot options in Howdy's config. Keep the config and models owned by
+   root. Howdy does not offer Windows Hello's spoof resistance.
+2. If the IR emitter needs a helper, add it to
+   `/etc/pam.d/breadgreet-face` before `pam_howdy.so`. The helper runs in
+   greetd's privileged PAM worker, so use a root-owned executable with an
+   absolute path. Use an absolute path for `pam_howdy.so` too if installed
+   outside PAM's normal module directory.
+3. Keep a spare authenticated VT available. Back up `/etc/pam.d/greetd` and
+   review the packaged Arch example at
+   `/usr/share/breadlock/greetd-face.pam` against it. The new
+   `pam_breadgreet_face.so` line goes after the local-login guards and
+   before the password stack. Preserve the existing account and session
+   rules, then try face and password sign-in. The button only appears if
+   the PAM policy offers method selection.
+4. To disable face sign-in, restore the original `/etc/pam.d/greetd` and
+   start a new login attempt. Password authentication does not depend on
+   Howdy, and no changes are required to `system-auth` or `sudo`.
+
 ## Building
 
 ```sh

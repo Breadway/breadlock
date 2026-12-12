@@ -16,9 +16,10 @@ optdepends=(
   'cage: minimal Wayland compositor to host breadgreet under greetd'
   'hyprland: the session breadlock protects and breadgreet launches'
   'upower: battery line on the lock screen'
+  'howdy: optional face sign-in (requires the native pam_howdy.so module)'
 )
 makedepends=('rust' 'cargo')
-backup=('etc/pam.d/breadlock')
+backup=('etc/pam.d/breadlock' 'etc/pam.d/breadgreet-face')
 source=("${pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
@@ -28,6 +29,8 @@ build() {
   # and breadlock-preview dev harnesses, which share the breadlock package
   # but aren't installed.
   cargo build --release --locked --bin breadlock --bin breadgreet
+  ${CC:-cc} $CPPFLAGS $CFLAGS -fPIC -shared $LDFLAGS \
+    -o pam_breadgreet_face.so packaging/pam/breadgreet_face.c -lpam
 }
 
 check() {
@@ -40,5 +43,8 @@ package() {
   install -Dm755 target/release/breadlock  "${pkgdir}/usr/bin/breadlock"
   install -Dm755 target/release/breadgreet "${pkgdir}/usr/bin/breadgreet"
   install -Dm644 packaging/pam.d/breadlock "${pkgdir}/etc/pam.d/breadlock"
+  install -Dm644 packaging/pam.d/breadgreet-face "${pkgdir}/etc/pam.d/breadgreet-face"
+  install -Dm644 packaging/pam.d/greetd-face.example "${pkgdir}/usr/share/breadlock/greetd-face.pam"
+  install -Dm755 pam_breadgreet_face.so "${pkgdir}/usr/lib/security/pam_breadgreet_face.so"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

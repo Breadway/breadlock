@@ -1,0 +1,5 @@
+#%PAM-1.0
+# Private matcher called by pam_breadgreet_face after explicit selection.
+auth       requisite    pam_localuser.so
+auth       requisite    pam_faillock.so preauth silent
+auth       [success=ok default=die] pam_howdy.so

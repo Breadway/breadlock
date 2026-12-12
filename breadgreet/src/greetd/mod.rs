@@ -15,6 +15,12 @@ pub enum Command {
     CancelSession,
 }
 
+/// A response is only valid for the account/attempt that sent the request.
+pub struct RequestForAttempt {
+    pub attempt: u64,
+    pub command: Command,
+}
+
 #[derive(Debug)]
 pub enum Event {
     Outcome(Outcome),
@@ -26,9 +32,9 @@ pub enum Event {
 /// and a later-dead socket are reported as [`Event::Error`]; the actor stays
 /// alive and reconnects on the next command so the UI cannot freeze with a
 /// dropped `cmd_rx`.
-pub async fn run_actor<E>(cmd_rx: mpsc::UnboundedReceiver<Command>, emit: E)
+pub async fn run_actor<E>(cmd_rx: mpsc::UnboundedReceiver<RequestForAttempt>, emit: E)
 where
-    E: FnMut(Event) + Send + 'static,
+    E: FnMut(u64, Event) + Send + 'static,
 {
     run_actor_with(cmd_rx, emit, Client::connect, DEFAULT_ROUNDTRIP_TIMEOUT).await;
 }
@@ -42,27 +48,36 @@ where
 const DEFAULT_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 async fn run_actor_with<E, C, Fut>(
-    mut cmd_rx: mpsc::UnboundedReceiver<Command>,
+    mut cmd_rx: mpsc::UnboundedReceiver<RequestForAttempt>,
     mut emit: E,
     mut connect: C,
     roundtrip_timeout: std::time::Duration,
 ) where
-    E: FnMut(Event),
+    E: FnMut(u64, Event),
     C: FnMut() -> Fut,
     Fut: Future<Output = Result<Client, GreetdError>>,
 {
     let mut client: Option<Client> = match connect().await {
         Ok(c) => Some(c),
         Err(err) => {
-            emit(Event::Error(format!("Cannot reach greetd: {err}")));
+            emit(0, Event::Error(format!("Cannot reach greetd: {err}")));
             None
         }
     };
 
-    while let Some(cmd) = cmd_rx.recv().await {
+    while let Some(RequestForAttempt {
+        attempt,
+        command: cmd,
+    }) = cmd_rx.recv().await
+    {
         if matches!(cmd, Command::CancelSession) {
             if let Some(c) = client.as_mut() {
-                c.cancel_session().await;
+                if tokio::time::timeout(roundtrip_timeout, c.cancel_session())
+                    .await
+                    .is_err()
+                {
+                    client = None;
+                }
             }
             continue;
         }
@@ -70,7 +85,7 @@ async fn run_actor_with<E, C, Fut>(
             match connect().await {
                 Ok(c) => client = Some(c),
                 Err(err) => {
-                    emit(Event::Error(format!("Cannot reach greetd: {err}")));
+                    emit(attempt, Event::Error(format!("Cannot reach greetd: {err}")));
                     continue;
                 }
             }
@@ -90,23 +105,24 @@ async fn run_actor_with<E, C, Fut>(
             // Dropping the client makes the next command reconnect fresh.
             Err(_elapsed) => {
                 client = None;
-                emit(Event::Error(format!(
-                    "greetd did not respond within {roundtrip_timeout:?}"
-                )));
+                emit(
+                    attempt,
+                    Event::Error(format!(
+                        "greetd did not respond within {roundtrip_timeout:?}"
+                    )),
+                );
                 continue;
             }
         };
         match result {
             CmdResult::Idle => {}
-            CmdResult::Started => emit(Event::SessionStarted),
-            CmdResult::Roundtrip(Ok(outcome)) => emit(Event::Outcome(outcome)),
+            CmdResult::Started => emit(attempt, Event::SessionStarted),
+            CmdResult::Roundtrip(Ok(outcome)) => emit(attempt, Event::Outcome(outcome)),
             CmdResult::Roundtrip(Err(err)) => {
                 if is_connection_error(&err) {
                     client = None;
-                } else if let Some(c) = client.as_mut() {
-                    c.cancel_session().await;
                 }
-                emit(Event::Error(err.to_string()));
+                emit(attempt, Event::Error(err.to_string()));
             }
         }
     }
@@ -149,6 +165,82 @@ mod tests {
     use greetd_ipc::{Request, Response};
     use tokio::net::UnixListener;
 
+    fn request(command: Command) -> RequestForAttempt {
+        RequestForAttempt {
+            attempt: 1,
+            command,
+        }
+    }
+
+    #[tokio::test]
+    async fn late_success_keeps_the_attempt_it_belongs_to() {
+        let path = sock("late-success");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(
+                matches!(Request::read_from(&mut stream).await.unwrap(), Request::CreateSession { username } if username == "alice")
+            );
+            started_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            Response::Success.write_to(&mut stream).await.unwrap();
+            assert!(matches!(
+                Request::read_from(&mut stream).await.unwrap(),
+                Request::CancelSession
+            ));
+            Response::Success.write_to(&mut stream).await.unwrap();
+            assert!(
+                matches!(Request::read_from(&mut stream).await.unwrap(), Request::CreateSession { username } if username == "bob")
+            );
+            Response::Success.write_to(&mut stream).await.unwrap();
+        });
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let connect_path = path.clone();
+        let actor = tokio::spawn(run_actor_with(
+            cmd_rx,
+            move |attempt, ev| {
+                ev_tx.send((attempt, ev)).unwrap();
+            },
+            move || {
+                let path = connect_path.clone();
+                async move { Client::connect_to(path).await }
+            },
+            std::time::Duration::from_secs(3),
+        ));
+        cmd_tx
+            .send(request(Command::CreateSession("alice".into())))
+            .unwrap();
+        started_rx.await.unwrap();
+        cmd_tx
+            .send(RequestForAttempt {
+                attempt: 2,
+                command: Command::CancelSession,
+            })
+            .unwrap();
+        cmd_tx
+            .send(RequestForAttempt {
+                attempt: 2,
+                command: Command::CreateSession("bob".into()),
+            })
+            .unwrap();
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            ev_rx.recv().await,
+            Some((1, Event::Outcome(Outcome::Success)))
+        ));
+        assert!(matches!(
+            ev_rx.recv().await,
+            Some((2, Event::Outcome(Outcome::Success)))
+        ));
+        drop(cmd_tx);
+        server.await.unwrap();
+        actor.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn sock(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "breadgreet-actor-{name}-{}.sock",
@@ -171,7 +263,7 @@ mod tests {
         let actor = tokio::spawn(async move {
             run_actor_with(
                 cmd_rx,
-                move |ev| {
+                move |_, ev| {
                     let _ = ev_tx.send(ev);
                 },
                 move || {
@@ -206,7 +298,9 @@ mod tests {
             Response::Success.write_to(&mut stream).await.unwrap();
         });
 
-        cmd_tx.send(Command::CreateSession("bob".into())).unwrap();
+        cmd_tx
+            .send(request(Command::CreateSession("bob".into())))
+            .unwrap();
         let ev = ev_rx.recv().await.expect("actor should retry after bind");
         match ev {
             Event::Outcome(Outcome::Success) => {}
@@ -248,7 +342,7 @@ mod tests {
         let actor = tokio::spawn(async move {
             run_actor_with(
                 cmd_rx,
-                move |ev| {
+                move |_, ev| {
                     let _ = ev_tx.send(ev);
                 },
                 move || {
@@ -262,7 +356,9 @@ mod tests {
 
         // Let the listener bind and the actor connect, then drive the roundtrip.
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        cmd_tx.send(Command::CreateSession("bob".into())).unwrap();
+        cmd_tx
+            .send(request(Command::CreateSession("bob".into())))
+            .unwrap();
 
         let ev = tokio::time::timeout(std::time::Duration::from_secs(5), ev_rx.recv())
             .await
@@ -313,7 +409,7 @@ mod tests {
         let actor = tokio::spawn(async move {
             run_actor_with(
                 cmd_rx,
-                move |ev| {
+                move |_, ev| {
                     let _ = ev_tx.send(ev);
                 },
                 move || {
@@ -326,7 +422,9 @@ mod tests {
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        cmd_tx.send(Command::CreateSession("bob".into())).unwrap();
+        cmd_tx
+            .send(request(Command::CreateSession("bob".into())))
+            .unwrap();
         let ev = ev_rx.recv().await.expect("first roundtrip error event");
         match ev {
             Event::Error(msg) => assert!(
@@ -336,7 +434,9 @@ mod tests {
             other => panic!("expected Error, got {other:?}"),
         }
 
-        cmd_tx.send(Command::CreateSession("bob".into())).unwrap();
+        cmd_tx
+            .send(request(Command::CreateSession("bob".into())))
+            .unwrap();
         let ev = ev_rx.recv().await.expect("recovery success event");
         match ev {
             Event::Outcome(Outcome::Success) => {}
