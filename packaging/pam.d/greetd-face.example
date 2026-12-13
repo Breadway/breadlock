@@ -4,14 +4,11 @@
 auth       required     pam_securetty.so
 auth       requisite    pam_nologin.so
 auth       required     pam_shells.so
-# Offers method selection and the optional face attempt. A face match skips
-# only the password stack below; every guard above still runs, and account and
-# session management are untouched. A password attempt is ignored here and
-# flows through system-local-login as usual.
-# abort=die stops a cancelled conversation before the password stack (which
-# would otherwise record a faillock entry for a scan the user cancelled).
-auth       [success=1 abort=die default=ignore] pam_breadgreet_face.so
+# Offers method selection and the optional face attempt. A match finishes the
+# auth phase (done); a password attempt or a miss is ignored and flows through
+# system-local-login as usual. A cancelled conversation (abort) stops here so
+# no faillock entry is written for a scan nobody typed a password for.
+auth       [success=done abort=die default=ignore] pam_breadgreet_face.so
 auth       include      system-local-login
-auth       optional     pam_faillock.so authsucc
 account    include      system-local-login
 session    include      system-local-login

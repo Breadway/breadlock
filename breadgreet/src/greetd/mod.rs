@@ -77,16 +77,7 @@ async fn run_actor_with<E, C, Fut>(
         }
     };
 
-    let mut pending: Option<RequestForAttempt> = None;
-    loop {
-        let RequestForAttempt { attempt, command } = match pending.take() {
-            Some(req) => req,
-            None => match cmd_rx.recv().await {
-                Some(req) => req,
-                None => break,
-            },
-        };
-
+    while let Some(RequestForAttempt { attempt, command }) = cmd_rx.recv().await {
         if matches!(command, Command::CancelSession) {
             if let Some(c) = client.as_mut() {
                 if tokio::time::timeout(cancel_timeout, c.cancel_session())
@@ -110,53 +101,17 @@ async fn run_actor_with<E, C, Fut>(
             }
         }
 
-        // Run the request, but stay responsive to a cancellation or a newer
-        // attempt (the user hit Escape or changed account). Such a request
-        // abandons the conversation immediately by dropping the connection,
-        // which also ends the greetd session; waiting for a wedged PAM module
-        // first could block the next attempt for the whole roundtrip timeout.
-        let mut deferred = None;
-        let mut abandoned = false;
-        let timed = {
-            let cmd = exec_cmd(client.as_mut().expect("just connected"), command);
-            tokio::pin!(cmd);
-            tokio::select! {
-                timed = tokio::time::timeout(roundtrip_timeout, &mut cmd) => Some(timed),
-                next = cmd_rx.recv() => match next {
-                    Some(next)
-                        if next.attempt != attempt
-                            || matches!(next.command, Command::CancelSession) =>
-                    {
-                        deferred = Some(next);
-                        abandoned = true;
-                        None
-                    }
-                    Some(next) => {
-                        // Same attempt (e.g. an acknowledgement): finish this
-                        // request first, then handle it.
-                        deferred = Some(next);
-                        Some(tokio::time::timeout(roundtrip_timeout, &mut cmd).await)
-                    }
-                    None => {
-                        abandoned = true;
-                        None
-                    }
-                }
-            }
-        };
-        if let Some(next) = deferred.take() {
-            pending = Some(next);
-        }
-        if abandoned {
-            client = None;
-            continue;
-        }
-        let result = match timed {
-            Some(Ok(result)) => result,
+        let result = match tokio::time::timeout(
+            roundtrip_timeout,
+            exec_cmd(client.as_mut().expect("just connected"), command),
+        )
+        .await
+        {
+            Ok(result) => result,
             // Hunger guard: the peer accepted our request but never answered.
             // Dropping the client ends the session and makes the next
             // command reconnect fresh.
-            Some(Err(_elapsed)) => {
+            Err(_elapsed) => {
                 client = None;
                 emit(
                     attempt,
@@ -166,8 +121,6 @@ async fn run_actor_with<E, C, Fut>(
                 );
                 continue;
             }
-            // Not reached: `abandoned` handled the other break.
-            None => continue,
         };
         match result {
             CmdResult::Idle => {}
@@ -304,7 +257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn newer_attempt_abandons_the_in_flight_request() {
+    async fn late_success_is_tagged_with_its_attempt() {
         let path = sock("late-success");
         let listener = UnixListener::bind(&path).unwrap();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -316,9 +269,12 @@ mod tests {
             );
             started_tx.send(()).unwrap();
             release_rx.await.unwrap();
-            // The actor may already have abandoned this connection.
-            let _ = Response::Success.write_to(&mut stream).await;
-            let (mut stream, _) = listener.accept().await.unwrap();
+            Response::Success.write_to(&mut stream).await.unwrap();
+            assert!(matches!(
+                Request::read_from(&mut stream).await.unwrap(),
+                Request::CancelSession
+            ));
+            Response::Success.write_to(&mut stream).await.unwrap();
             assert!(
                 matches!(Request::read_from(&mut stream).await.unwrap(), Request::CreateSession { username } if username == "bob")
             );
@@ -356,72 +312,16 @@ mod tests {
             })
             .unwrap();
         release_tx.send(()).unwrap();
-        // The superseded attempt's late success is never delivered.
+        // The superseded result still arrives, tagged with its own attempt:
+        // the UI ignores it instead of starting alice's session.
+        assert!(matches!(
+            ev_rx.recv().await,
+            Some((1, Event::Outcome(Outcome::Success)))
+        ));
         assert!(matches!(
             ev_rx.recv().await,
             Some((2, Event::Outcome(Outcome::Success)))
         ));
-        drop(cmd_tx);
-        server.await.unwrap();
-        actor.await.unwrap();
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[tokio::test]
-    async fn cancel_abandons_a_hung_request_without_waiting_for_the_timeout() {
-        let path = sock("cancel-hung");
-        let listener = UnixListener::bind(&path).unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            assert!(matches!(
-                Request::read_from(&mut stream).await.unwrap(),
-                Request::CreateSession { .. }
-            ));
-            // Never answer; the actor must abandon this connection on cancel.
-            assert!(Request::read_from(&mut stream).await.is_err());
-            let (mut stream, _) = listener.accept().await.unwrap();
-            assert!(matches!(
-                Request::read_from(&mut stream).await.unwrap(),
-                Request::CreateSession { .. }
-            ));
-            Response::Success.write_to(&mut stream).await.unwrap();
-        });
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-        let connect_path = path.clone();
-        let actor = tokio::spawn(run_actor_with(
-            cmd_rx,
-            move |_, ev| {
-                ev_tx.send(ev).unwrap();
-            },
-            move || {
-                let path = connect_path.clone();
-                async move { Client::connect_to(path).await }
-            },
-            // Long enough that only the cancel can unblock it.
-            std::time::Duration::from_secs(30),
-            std::time::Duration::from_millis(200),
-        ));
-        cmd_tx
-            .send(request(Command::CreateSession("bob".into())))
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        cmd_tx
-            .send(RequestForAttempt {
-                attempt: 2,
-                command: Command::CancelSession,
-            })
-            .unwrap();
-        cmd_tx
-            .send(RequestForAttempt {
-                attempt: 2,
-                command: Command::CreateSession("bob".into()),
-            })
-            .unwrap();
-        let event = tokio::time::timeout(std::time::Duration::from_secs(3), ev_rx.recv())
-            .await
-            .expect("cancel must abandon the hung request, not wait for the roundtrip timeout");
-        assert!(matches!(event, Some(Event::Outcome(Outcome::Success))));
         drop(cmd_tx);
         server.await.unwrap();
         actor.await.unwrap();

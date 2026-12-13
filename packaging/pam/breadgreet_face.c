@@ -1,8 +1,14 @@
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <security/pam_appl.h>
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
+#include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "face_control.h"
@@ -11,8 +17,9 @@
 #define FACE_SERVICE "breadgreet-face"
 /* Arch keeps PAM policy here; the public headers don't export a macro. */
 #define PAM_CONFDIR "/etc/pam.d"
-/* Nested policy: guards, then the matcher, then a stack failure so an
-   incomplete policy cannot succeed, then the marker proving a match. */
+/* Howdy waits at most a few seconds for a face; the rest is headroom for a
+   slow camera open. A wedged driver read is killed at this bound. */
+#define DEFAULT_SCAN_TIMEOUT_MS 8000
 
 /* The matcher must never ask the greeter for credentials. */
 static int face_conversation(int count, const struct pam_message **messages,
@@ -32,19 +39,109 @@ static int face_conversation(int count, const struct pam_message **messages,
     return *response == NULL ? PAM_BUF_ERR : PAM_SUCCESS;
 }
 
-/* The marker records a positive match on the nested handle. The aggregate
-   PAM result alone is not proof: an incomplete policy can also succeed. */
-static int face_matched(pam_handle_t *face)
+/* Scan result reported by the child process. */
+enum scan_result { SCAN_MATCHED = 0, SCAN_MISSED = 1, SCAN_INCOMPLETE = 2 };
+
+/* Did the marker run? Aggregate success is not proof of a match: an
+   incomplete policy can also succeed. */
+static int face_marked(pam_handle_t *face)
 {
-    const void *matched = NULL;
-    return pam_get_data(face, FACE_MATCHED_DATA, &matched) == PAM_SUCCESS && matched != NULL;
+    int marked = 0;
+    char **env = pam_getenvlist(face);
+    for (char **item = env; item != NULL && *item != NULL; item++) {
+        if (strncmp(*item, BREADGREET_FACE_MATCHED_ENV "=",
+                    strlen(BREADGREET_FACE_MATCHED_ENV) + 1) == 0)
+            marked = 1;
+        free(*item);
+    }
+    free(env);
+    return marked;
+}
+
+/* Child side: the nested matcher stack. Returns a scan_result. */
+static int run_matcher(const char *username, const char *confdir)
+{
+    pam_handle_t *face = NULL;
+    const struct pam_conv conv = {face_conversation, NULL};
+    int result = pam_start_confdir(FACE_SERVICE, username, &conv, confdir, &face);
+    if (result != PAM_SUCCESS)
+        return SCAN_MISSED;
+    result = pam_authenticate(face, PAM_SILENT);
+    int matched = result == PAM_SUCCESS && face_marked(face);
+    pam_end(face, result);
+    if (matched)
+        return SCAN_MATCHED;
+    return result == PAM_CONV_ERR ? SCAN_INCOMPLETE : SCAN_MISSED;
+}
+
+/* Run the matcher in its own process group so a wedged camera read can be
+   killed instead of holding greetd's PAM worker (and every later sign-in)
+   forever. Returns SCAN_MISSED on any failure or timeout. */
+static int bounded_matcher(const char *username, const char *confdir, int timeout_ms)
+{
+    int fds[2];
+    if (pipe(fds) != 0)
+        return SCAN_MISSED;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return SCAN_MISSED;
+    }
+    if (pid == 0) {
+        close(fds[0]);
+        /* Both sides set the group so there is no race with the parent. */
+        setpgid(0, 0);
+        unsigned char code = (unsigned char)run_matcher(username, confdir);
+        ssize_t written = write(fds[1], &code, 1);
+        (void)written;
+        _exit(0);
+    }
+    close(fds[1]);
+    setpgid(pid, pid);
+
+    struct pollfd pfd = {.fd = fds[0], .events = POLLIN};
+    int ready = poll(&pfd, 1, timeout_ms);
+    int code = SCAN_MISSED;
+    if (ready == 1) {
+        unsigned char byte = SCAN_MISSED;
+        if (read(fds[0], &byte, 1) == 1)
+            code = byte;
+    } else if (ready == 0) {
+        /* Also kills Howdy's Python compare process in the same group. */
+        kill(-pid, SIGKILL);
+    }
+    close(fds[0]);
+    int status;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return code;
+}
+
+/* `scan_timeout_ms=` and `confdir=` are root-controlled module arguments;
+   confdir exists so the fixture tests can run without touching /etc/pam.d. */
+static void parse_args(int argc, const char **argv, int *timeout_ms, const char **confdir)
+{
+    *timeout_ms = DEFAULT_SCAN_TIMEOUT_MS;
+    *confdir = PAM_CONFDIR;
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strncmp(arg, "scan_timeout_ms=", 16) == 0) {
+            long value = strtol(arg + 16, NULL, 10);
+            if (value >= 100 && value <= 60000)
+                *timeout_ms = (int)value;
+        } else if (strncmp(arg, "confdir=", 8) == 0 && arg[8] == '/') {
+            *confdir = arg + 8;
+        }
+    }
 }
 
 int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv)
 {
     (void)flags;
-    (void)argc;
-    (void)argv;
+    int timeout_ms;
+    const char *confdir;
+    parse_args(argc, argv, &timeout_ms, &confdir);
 
     const char *service = NULL;
     const char *username = NULL;
@@ -63,25 +160,17 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     if (!scan)
         return PAM_IGNORE;
 
-    /* Do not fall back to PAM's 'other' service when the matcher is missing. */
-    if (access(PAM_CONFDIR "/" FACE_SERVICE, R_OK) != 0)
-        return PAM_IGNORE;
-    pam_handle_t *face = NULL;
-    const struct pam_conv conv = {face_conversation, NULL};
-    if (pam_start(FACE_SERVICE, username, &conv, &face) != PAM_SUCCESS)
+    char policy[PATH_MAX];
+    if (snprintf(policy, sizeof(policy), "%s/%s", confdir, FACE_SERVICE) >= (int)sizeof(policy) ||
+        access(policy, R_OK) != 0)
         return PAM_IGNORE;
 
     int notified = pam_info(pamh, "Looking for your face…");
-    if (notified != PAM_SUCCESS) {
-        pam_end(face, PAM_ABORT);
+    if (notified != PAM_SUCCESS)
         return notified == PAM_CONV_ERR ? PAM_ABORT : PAM_IGNORE;
-    }
 
-    result = pam_authenticate(face, PAM_SILENT);
-    int matched = result == PAM_SUCCESS && face_matched(face);
-    pam_end(face, result);
-
-    if (matched)
+    int code = bounded_matcher(username, confdir, timeout_ms);
+    if (code == SCAN_MATCHED)
         return PAM_SUCCESS;
 
     /* A cancelled outer conversation (Escape) must stop the stack: letting it
@@ -90,7 +179,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
        maps abort=die; a miss maps to ignore so the password prompt stays. */
     notified = pam_info(
         pamh,
-        result == PAM_CONV_ERR
+        code == SCAN_INCOMPLETE
             ? "Face sign-in did not complete. Enter your password."
             : "Face unlock unavailable or no match. Enter your password.");
     if (notified == PAM_CONV_ERR)

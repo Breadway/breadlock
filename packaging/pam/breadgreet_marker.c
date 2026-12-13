@@ -1,6 +1,8 @@
 /* Runs after a successful face match in the nested breadgreet-face stack and
    records it for pam_breadgreet_face, which never trusts aggregate PAM success
-   by itself. A no-op marker: it grants nothing on its own. */
+   by itself. It grants nothing on its own. pam_get_data is module-only in
+   recent Linux-PAM, so the marker travels in the PAM environment, which is
+   readable by the calling application. */
 #include <security/pam_modules.h>
 #include <stddef.h>
 
@@ -11,7 +13,7 @@ int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **ar
     (void)flags;
     (void)argc;
     (void)argv;
-    return pam_set_data(pamh, FACE_MATCHED_DATA, (void *)1, NULL);
+    return pam_putenv(pamh, BREADGREET_FACE_MATCHED_ENV "=1");
 }
 
 int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv)

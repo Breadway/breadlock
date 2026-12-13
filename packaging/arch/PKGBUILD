@@ -40,6 +40,13 @@ build() {
 check() {
   cd "${srcdir}/${pkgname}-${pkgver}"
   cargo test --release --locked --workspace
+  # Fixture-based PAM regressions for the face sign-in modules. They run as
+  # the build user against a temporary policy directory (no root, no /etc).
+  ${CC:-cc} -Wall -Wextra -Werror -o face-pam-test \
+    packaging/pam/tests/face_pam_test.c -lpam
+  ${CC:-cc} -Wall -Wextra -Werror -fPIC -shared -o slow_matcher.so \
+    packaging/pam/tests/slow_matcher.c -lpam
+  ./face-pam-test ./pam_breadgreet_face.so ./pam_breadgreet_marker.so ./slow_matcher.so
 }
 
 package() {
