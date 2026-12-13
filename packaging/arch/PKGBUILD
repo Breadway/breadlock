@@ -29,8 +29,12 @@ build() {
   # and breadlock-preview dev harnesses, which share the breadlock package
   # but aren't installed.
   cargo build --release --locked --bin breadlock --bin breadgreet
-  ${CC:-cc} $CPPFLAGS $CFLAGS -fPIC -shared $LDFLAGS \
-    -o pam_breadgreet_face.so packaging/pam/breadgreet_face.c -lpam
+  # Face sign-in PAM modules: the greetd-facing selector and the marker that
+  # proves the nested matcher actually matched.
+  for module in breadgreet_face breadgreet_marker; do
+    ${CC:-cc} $CPPFLAGS $CFLAGS -fPIC -shared $LDFLAGS \
+      -Ipackaging/pam -o "pam_${module}.so" "packaging/pam/${module}.c" -lpam
+  done
 }
 
 check() {
@@ -46,5 +50,6 @@ package() {
   install -Dm644 packaging/pam.d/breadgreet-face "${pkgdir}/etc/pam.d/breadgreet-face"
   install -Dm644 packaging/pam.d/greetd-face.example "${pkgdir}/usr/share/breadlock/greetd-face.pam"
   install -Dm755 pam_breadgreet_face.so "${pkgdir}/usr/lib/security/pam_breadgreet_face.so"
+  install -Dm755 pam_breadgreet_marker.so "${pkgdir}/usr/lib/security/pam_breadgreet_marker.so"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

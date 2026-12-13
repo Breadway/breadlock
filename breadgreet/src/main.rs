@@ -409,7 +409,7 @@ impl SimpleComponent for App {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, _sender: ComponentSender<Self>) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         match msg {
             AppInput::ClockTick => {
                 self.clock_lbl.set_label(&current_time(&self.clock_format));
@@ -421,7 +421,9 @@ impl SimpleComponent for App {
             AppInput::ChooseFace => self.choose_face(),
             AppInput::Greetd(attempt, event) if attempt == self.attempt => match event {
                 greetd::Event::Outcome(Outcome::Success) => self.start_session(),
-                greetd::Event::Outcome(Outcome::Prompt(prompt)) => self.handle_prompt(prompt),
+                greetd::Event::Outcome(Outcome::Prompt(prompt)) => {
+                    self.handle_prompt(prompt, sender.clone())
+                }
                 greetd::Event::Error(description) => self.show_error(&description),
                 greetd::Event::SessionStarted => {
                     // greetd waits for this process to exit before exec'ing the session.
@@ -534,24 +536,27 @@ impl App {
         self.dispatch(greetd::Command::Respond(Some(method.into())));
     }
 
-    fn handle_prompt(&mut self, prompt: AuthPrompt) {
+    fn handle_prompt(&mut self, prompt: AuthPrompt, sender: ComponentSender<Self>) {
         match prompt {
             AuthPrompt::SignInMethod => {
                 self.show_auth_entry("Password", false);
                 self.stage = Stage::Method;
+                // The greetd roundtrip is done while PAM waits for the method
+                // answer, so the spinner must not keep spinning.
+                self.sync_busy();
             }
             AuthPrompt::Info(message) => {
                 self.status_lbl.remove_css_class("error");
                 self.status_lbl.set_label(&message);
                 self.pam_status_held = true;
-                self.dispatch(greetd::Command::Respond(None));
+                self.acknowledge(sender);
             }
             AuthPrompt::Error(message) => {
                 self.status_lbl.add_css_class("error");
                 self.status_lbl.set_label(&message);
                 self.flash_error();
                 self.pam_status_held = true;
-                self.dispatch(greetd::Command::Respond(None));
+                self.acknowledge(sender);
             }
             AuthPrompt::Visible(message) => {
                 self.entry.set_text("");
@@ -565,6 +570,26 @@ impl App {
             }
             AuthPrompt::Secret(message) => self.show_auth_entry(&message, false),
         }
+    }
+
+    /// Acknowledges an info/error prompt without blocking the UI thread: the
+    /// reply can also arrive during a face scan, whose matcher would otherwise
+    /// freeze the window until the actor finished it.
+    fn acknowledge(&mut self, sender: ComponentSender<Self>) {
+        let attempt = self.attempt;
+        let command = greetd::Command::Respond(None);
+        let tx = self.cmd_tx.clone();
+        relm4::spawn(async move {
+            if tx
+                .send(greetd::RequestForAttempt { attempt, command })
+                .is_err()
+            {
+                sender.input(AppInput::Greetd(
+                    attempt,
+                    greetd::Event::Error("Cannot reach greetd".into()),
+                ));
+            }
+        });
     }
 
     fn show_auth_entry(&mut self, message: &str, visible: bool) {

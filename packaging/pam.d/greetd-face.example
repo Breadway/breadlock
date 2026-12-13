@@ -1,9 +1,17 @@
 #%PAM-1.0
-# Opt-in Arch greetd policy. Review against your existing /etc/pam.d/greetd.
+# Opt-in Arch greetd policy. Diff this against the existing /etc/pam.d/greetd
+# and keep every guard and control your install already has.
 auth       required     pam_securetty.so
 auth       requisite    pam_nologin.so
 auth       required     pam_shells.so
-auth       sufficient   pam_breadgreet_face.so
+# Offers method selection and the optional face attempt. A face match skips
+# only the password stack below; every guard above still runs, and account and
+# session management are untouched. A password attempt is ignored here and
+# flows through system-local-login as usual.
+# abort=die stops a cancelled conversation before the password stack (which
+# would otherwise record a faillock entry for a scan the user cancelled).
+auth       [success=1 abort=die default=ignore] pam_breadgreet_face.so
 auth       include      system-local-login
+auth       optional     pam_faillock.so authsucc
 account    include      system-local-login
 session    include      system-local-login

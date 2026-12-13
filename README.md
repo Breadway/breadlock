@@ -61,8 +61,10 @@ With the optional greetd PAM integration enabled, select an account (or
 enter its username), then click **Use face unlock**. The camera stays off
 until you click the button. You can instead type your password and press
 Enter as usual. A missed or unavailable scan returns to the password
-prompt without recording a wrong password. Escape cancels sign-in: any
-result from the cancelled scan is ignored.
+prompt without recording a wrong password. A cancelled scan is reported
+separately. Escape cancels sign-in: any result from the cancelled scan is
+ignored, and a wedged scan is abandoned after the greeter's request timeout
+so the next attempt can start.
 
 1. Install a native Howdy PAM build (`pam_howdy.so`), configure the IR
    camera, and enroll the account. Reuse an existing Howdy enrollment if
@@ -79,8 +81,10 @@ result from the cancelled scan is ignored.
    `/usr/share/breadlock/greetd-face.pam` against it. The new
    `pam_breadgreet_face.so` line goes after the local-login guards and
    before the password stack. Preserve the existing account and session
-   rules, then try face and password sign-in. The button only appears if
-   the PAM policy offers method selection.
+   rules, then try face and password sign-in. Password entries still go
+   through the rest of the stack, so do not make the face module
+   `sufficient` ahead of controls you need for password logins. The button
+   only appears if the PAM policy offers method selection.
 4. To disable face sign-in, restore the original `/etc/pam.d/greetd` and
    start a new login attempt. Password authentication does not depend on
    Howdy, and no changes are required to `system-auth` or `sudo`.
