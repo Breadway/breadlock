@@ -98,6 +98,19 @@ fn load_css(font_family: &str) -> String {
          .login-entry:focus-within image {{ color: @accent; }}\
          \
          /* ---- status line -------------------------------------- */\
+         .login-face {{\
+            margin-top: 10px;\
+            padding: 7px 12px;\
+            border: 1px solid alpha(@accent, 0.32);\
+            border-radius: 9px;\
+            background: alpha(@accent, 0.10);\
+            color: @on-surface;\
+            box-shadow: none;\
+         }}\
+         .login-face:hover, .login-face:focus-visible {{\
+            border-color: @accent;\
+            background: alpha(@accent, 0.22);\
+         }}\
          .login-status {{\
              font-size: 12px; color: alpha(@on-surface, 0.68);\
              margin-top: 12px; min-height: 1em;\

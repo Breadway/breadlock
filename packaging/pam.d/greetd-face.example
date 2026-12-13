@@ -1,0 +1,21 @@
+#%PAM-1.0
+# Opt-in Arch greetd policy. Diff this against the existing /etc/pam.d/greetd
+# and keep every guard and control your install already has.
+auth       required     pam_securetty.so
+auth       requisite    pam_nologin.so
+auth       required     pam_shells.so
+# A face match skips the password substack and its following jump. Use
+# substack, not include: PAM counts a substack as one entry when jumping.
+# Abort stops here before the password stack can record a failed attempt.
+auth       [success=2 abort=die default=ignore] pam_breadgreet_face.so
+auth       substack     system-local-login
+# Only the face path needs these system-auth steps here. The password stack
+# already runs them on success. Do not clear its tally after a password failure.
+auth       [success=2 default=ignore] pam_permit.so
+auth       required     pam_env.so
+auth       required     pam_faillock.so authsucc
+# Put additional auth controls required by both methods here (or before the
+# selector), outside the password substack. Preserve account restrictions and
+# session setup in their own phases, which run after either method succeeds.
+account    include      system-local-login
+session    include      system-local-login

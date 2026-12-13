@@ -6,6 +6,8 @@ use greetd_ipc::codec::TokioCodec;
 use greetd_ipc::{AuthMessageType, ErrorType, Request, Response};
 use tokio::net::UnixStream;
 
+const METHOD_PROMPT: &str = "breadgreet:sign-in-method:v1";
+
 #[derive(Debug, thiserror::Error)]
 pub enum GreetdError {
     #[error("$GREETD_SOCK is not set: breadgreet must be launched by greetd")]
@@ -24,6 +26,8 @@ pub enum GreetdError {
 /// One step of a PAM conversation, as relayed by greetd.
 #[derive(Debug, Clone)]
 pub enum AuthPrompt {
+    /// Optional breadgreet PAM module has paused before checking credentials.
+    SignInMethod,
     /// Answer should be shown as typed (e.g. a username confirmation).
     Visible(String),
     /// Answer should be masked (a password).
@@ -110,12 +114,16 @@ impl Client {
     }
 
     /// Aborts an in-progress login flow (e.g. the user hit Escape). Per the
-    /// protocol this can only be called before `StartSession`; best-effort,
-    /// errors here don't matter to the caller since the flow is being torn
-    /// down either way.
+    /// protocol this can only be called before `StartSession`. Best effort:
+    /// the caller invalidates the local attempt regardless of the reply.
     pub async fn cancel_session(&mut self) {
-        let _ = Request::CancelSession.write_to(&mut self.stream).await;
-        let _ = Response::read_from(&mut self.stream).await;
+        if Request::CancelSession
+            .write_to(&mut self.stream)
+            .await
+            .is_ok()
+        {
+            let _ = Response::read_from(&mut self.stream).await;
+        }
     }
 
     async fn roundtrip(&mut self, req: Request) -> Result<Outcome, GreetdError> {
@@ -126,6 +134,9 @@ impl Client {
                 auth_message_type,
                 auth_message,
             } => Ok(Outcome::Prompt(match auth_message_type {
+                AuthMessageType::Visible if auth_message == METHOD_PROMPT => {
+                    AuthPrompt::SignInMethod
+                }
                 AuthMessageType::Visible => AuthPrompt::Visible(auth_message),
                 AuthMessageType::Secret => AuthPrompt::Secret(auth_message),
                 AuthMessageType::Info => AuthPrompt::Info(auth_message),
@@ -184,6 +195,47 @@ mod tests {
 
         server.await.unwrap();
         std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn face_method_can_fall_through_to_password() {
+        let (path, listener) = bind_socket("face-fallback");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(matches!(
+                Request::read_from(&mut stream).await.unwrap(),
+                Request::CreateSession { username } if username == "alice"
+            ));
+            Response::AuthMessage {
+                auth_message_type: AuthMessageType::Visible,
+                auth_message: METHOD_PROMPT.into(),
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+            assert!(matches!(
+                Request::read_from(&mut stream).await.unwrap(),
+                Request::PostAuthMessageResponse { response: Some(method) } if method == "face"
+            ));
+            Response::AuthMessage {
+                auth_message_type: AuthMessageType::Secret,
+                auth_message: "Password:".into(),
+            }
+            .write_to(&mut stream)
+            .await
+            .unwrap();
+        });
+        let mut client = Client::connect_to(&path).await.unwrap();
+        assert!(matches!(
+            client.create_session("alice").await.unwrap(),
+            Outcome::Prompt(AuthPrompt::SignInMethod)
+        ));
+        assert!(matches!(
+            client.respond(Some("face".into())).await.unwrap(),
+            Outcome::Prompt(AuthPrompt::Secret(_))
+        ));
+        server.await.unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

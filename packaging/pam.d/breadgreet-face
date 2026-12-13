@@ -1,0 +1,12 @@
+#%PAM-1.0
+# Nested matcher stack, entered only after explicit face selection.
+auth       requisite    pam_localuser.so
+auth       requisite    pam_faillock.so preauth silent
+# This runs face recognition (Howdy), not password checks: no pam_unix.
+# A success skips the deny line; anything else (miss, unavailable, error)
+# hits it and fails the stack.
+auth       [success=1 default=ignore] pam_howdy.so
+auth       requisite    pam_deny.so
+# Only reached after a matcher success. pam_breadgreet_face requires this
+# marker, so an incomplete policy can never be mistaken for a face match.
+auth       required     pam_breadgreet_marker.so
