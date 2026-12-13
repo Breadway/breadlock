@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 /// Extra zoom beyond plain cover-fit: matches breadlock's `KENBURNS_ZOOM`.
 const KENBURNS_ZOOM: f32 = 1.06;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum Stage {
     /// Waiting for a username typed into `entry`: only reached when user
     /// enumeration is off or found nothing (see [`App::typed_mode`]).
@@ -23,13 +23,42 @@ enum Stage {
     Method,
     /// greetd/PAM asked a question; `entry` holds the answer (masking is
     /// applied imperatively on the entry widget when the prompt arrives).
-    Prompt,
+    Prompt { secret: bool },
     /// A request is in flight; input is disabled so a second Enter can't
     /// race it. Also the initial stage in auto-user mode, while the opening
     /// `CreateSession` is in flight.
     Working,
     /// `StartSession` has been sent; Escape must not cancel.
     Starting,
+}
+
+#[derive(Default)]
+struct Attempt(u64);
+
+impl Attempt {
+    fn current_event(&self, id: u64, event: greetd::Event) -> Option<greetd::Event> {
+        (id == self.0).then_some(event)
+    }
+
+    fn invalidate(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+
+    fn escape(&mut self, stage: Stage) -> bool {
+        if matches!(stage, Stage::Username | Stage::Starting) {
+            return false;
+        }
+        self.invalidate();
+        true
+    }
+
+    fn switch_user(&mut self, stage: Stage, current: usize, next: usize, count: usize) -> bool {
+        if matches!(stage, Stage::Starting) || next >= count || next == current {
+            return false;
+        }
+        self.invalidate();
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -76,7 +105,7 @@ struct App {
     /// While PAM switches from method selection to its first password prompt,
     /// keep the submitted text in the disabled, masked entry.
     password_submitted: bool,
-    attempt: u64,
+    attempt: Attempt,
     cmd_tx: mpsc::UnboundedSender<greetd::RequestForAttempt>,
 }
 
@@ -394,7 +423,7 @@ impl SimpleComponent for App {
             date_format: config.appearance.clock.date_format.clone(),
             pam_status_held: false,
             password_submitted: false,
-            attempt: 0,
+            attempt: Attempt::default(),
             cmd_tx,
         };
         model
@@ -419,18 +448,18 @@ impl SimpleComponent for App {
             }
             AppInput::Submit => self.handle_submit(),
             AppInput::ChooseFace => self.choose_face(),
-            AppInput::Greetd(attempt, event) if attempt == self.attempt => match event {
-                greetd::Event::Outcome(Outcome::Success) => self.start_session(),
-                greetd::Event::Outcome(Outcome::Prompt(prompt)) => self.handle_prompt(prompt),
-                greetd::Event::Error(description) => self.show_error(&description),
-                greetd::Event::SessionStarted => {
+            AppInput::Greetd(attempt, event) => match self.attempt.current_event(attempt, event) {
+                Some(greetd::Event::Outcome(Outcome::Success)) => self.start_session(),
+                Some(greetd::Event::Outcome(Outcome::Prompt(prompt))) => self.handle_prompt(prompt),
+                Some(greetd::Event::Error(description)) => self.show_error(&description),
+                Some(greetd::Event::SessionStarted) => {
                     // greetd waits for this process to exit before exec'ing the session.
                     self.status_lbl.set_label("Starting session…");
                     relm4::main_application().quit();
                     std::process::exit(0);
                 }
+                None => {}
             },
-            AppInput::Greetd(..) => {}
             AppInput::SessionSelected(idx) => {
                 let idx = idx as usize;
                 if idx < self.sessions.len() {
@@ -506,14 +535,20 @@ impl App {
                 self.pam_status_held = false;
                 self.dispatch(greetd::Command::CreateSession(self.username.clone()));
             }
-            Stage::Prompt => {
+            Stage::Prompt { secret } => {
                 let text = self.entry.text().to_string();
+                let Some(answer) = prompt_answer(text, *secret) else {
+                    return;
+                };
                 self.entry.set_text("");
                 self.entry.set_sensitive(false);
                 self.stage = Stage::Working;
-                self.dispatch(greetd::Command::Respond(prompt_answer(text)));
+                self.dispatch(greetd::Command::Respond(Some(answer)));
             }
             Stage::Method => {
+                if self.entry.text().is_empty() {
+                    return;
+                }
                 self.password_submitted = true;
                 self.choose_method("password");
             }
@@ -563,7 +598,7 @@ impl App {
             }
             AuthPrompt::Secret(_) if self.password_submitted => {
                 self.password_submitted = false;
-                self.stage = Stage::Prompt;
+                self.stage = Stage::Prompt { secret: true };
                 self.handle_submit();
             }
             AuthPrompt::Secret(message) => self.show_auth_entry(&message, false),
@@ -586,7 +621,7 @@ impl App {
             .set_primary_icon_name(Some("dialog-password-symbolic"));
         self.entry.set_sensitive(true);
         self.entry.grab_focus();
-        self.stage = Stage::Prompt;
+        self.stage = Stage::Prompt { secret: !visible };
     }
 
     fn start_session(&mut self) {
@@ -615,7 +650,9 @@ impl App {
     /// Multi-user auto mode: the picker changed. Tear down the current greetd
     /// conversation and open a fresh one for the newly selected account.
     fn switch_user(&mut self, idx: usize) {
-        if matches!(self.stage, Stage::Starting) || idx >= self.users.len() || idx == self.user_idx
+        if !self
+            .attempt
+            .switch_user(self.stage, self.user_idx, idx, self.users.len())
         {
             return;
         }
@@ -629,24 +666,17 @@ impl App {
         self.entry.set_sensitive(false);
         self.entry.set_placeholder_text(Some("Password"));
         self.stage = Stage::Working;
-        self.attempt = self.attempt.wrapping_add(1);
         self.dispatch(greetd::Command::CancelSession);
         self.dispatch(greetd::Command::CreateSession(self.username.clone()));
     }
 
     fn cancel_auth(&mut self) {
-        match self.stage {
-            Stage::Starting => {}
-            Stage::Username => {
-                self.entry.set_text("");
-            }
-            Stage::Method | Stage::Prompt | Stage::Working => {
-                self.status_lbl.set_label("");
-                self.status_lbl.remove_css_class("error");
-                // `reset_auth` dispatches the CancelSession itself, so we don't
-                // double-send it here.
-                self.reset_auth();
-            }
+        if self.attempt.escape(self.stage) {
+            self.status_lbl.set_label("");
+            self.status_lbl.remove_css_class("error");
+            self.reset_auth();
+        } else if matches!(self.stage, Stage::Username) {
+            self.entry.set_text("");
         }
     }
 
@@ -659,7 +689,7 @@ impl App {
     fn send(&self, command: greetd::Command) -> bool {
         self.cmd_tx
             .send(greetd::RequestForAttempt {
-                attempt: self.attempt,
+                attempt: self.attempt.0,
                 command,
             })
             .is_ok()
@@ -673,6 +703,7 @@ impl App {
             self.status_lbl.add_css_class("error");
             self.flash_error();
         }
+        self.attempt.invalidate();
         self.reset_auth();
     }
 
@@ -687,7 +718,6 @@ impl App {
         self.entry.set_visibility(true);
         self.pam_status_held = false;
         self.password_submitted = false;
-        self.attempt = self.attempt.wrapping_add(1);
 
         // On a broken channel set the failure label directly rather than
         // recursing through `show_error` (which calls back here forever).
@@ -724,10 +754,10 @@ impl App {
     }
 }
 
-/// Secret/Visible answers are always `Some`, including the empty string.
-/// greetd/PAM treat `None` as a conversation cancel.
-fn prompt_answer(text: String) -> Option<String> {
-    Some(text)
+/// Ignore empty secret answers. Visible PAM questions can accept an empty
+/// answer, which must still be sent as `Some("")` in the greetd protocol.
+fn prompt_answer(text: String, secret: bool) -> Option<String> {
+    (!secret || !text.is_empty()).then_some(text)
 }
 
 /// Paints the configured wallpaper full-screen behind the login card. The
@@ -849,8 +879,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_password_is_some_empty_string() {
-        assert_eq!(prompt_answer(String::new()), Some(String::new()));
-        assert_eq!(prompt_answer("hunter2".into()), Some("hunter2".into()));
+    fn empty_password_is_ignored_but_empty_visible_answer_is_valid() {
+        assert_eq!(prompt_answer(String::new(), true), None);
+        assert_eq!(prompt_answer(String::new(), false), Some(String::new()));
+        assert_eq!(
+            prompt_answer("hunter2".into(), true),
+            Some("hunter2".into())
+        );
+    }
+
+    #[test]
+    fn escape_during_scan_suppresses_stale_success_before_start_session() {
+        let mut attempt = Attempt::default();
+        let scanning = attempt.0;
+        assert!(attempt.escape(Stage::Working));
+        assert_stale_success_cannot_start_session(&attempt, scanning);
+    }
+
+    #[test]
+    fn switching_account_during_scan_suppresses_stale_success_before_start_session() {
+        let mut attempt = Attempt::default();
+        let scanning = attempt.0;
+        assert!(attempt.switch_user(Stage::Working, 0, 1, 2));
+        assert_stale_success_cannot_start_session(&attempt, scanning);
+    }
+
+    fn assert_stale_success_cannot_start_session(attempt: &Attempt, stale: u64) {
+        let success = || greetd::Event::Outcome(Outcome::Success);
+        assert!(attempt.current_event(stale, success()).is_none());
+        assert!(matches!(
+            attempt.current_event(attempt.0, success()),
+            Some(greetd::Event::Outcome(Outcome::Success))
+        ));
     }
 }

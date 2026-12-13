@@ -48,15 +48,17 @@ where
 
 /// Upper bound for a single greetd roundtrip. Without it, a hung PAM module
 /// would leave the actor blocked on a `read_from` forever and the UI stuck on
-/// the "Working" spinner. When it fires the connection is abandoned, which
-/// ends the greetd session, and an [`Event::Error`] is surfaced. Generous on
+/// the "Working" spinner. When it fires the connection is abandoned and
+/// an [`Event::Error`] is surfaced. Generous on
 /// purpose: a slow disk or a deliberate password iterate shouldn't
 /// false-positive, but a wedged peer must not wedge the greeter.
 const DEFAULT_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Upper bound on cancelling a conversation. A wedged peer must not hold the
-/// actor queue, or the next attempt could never start.
-const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bounds the actor's wait for a cancel response. greetd 0.10.3 keeps its
+/// PAM worker until the module returns, so allow the default 8-second face
+/// scan plus 4 seconds for PAM cleanup and IPC. Custom scan bounds can be
+/// longer; abandoning the socket only frees the actor's queue.
+const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 async fn run_actor_with<E, C, Fut>(
     mut cmd_rx: mpsc::UnboundedReceiver<RequestForAttempt>,
@@ -84,8 +86,8 @@ async fn run_actor_with<E, C, Fut>(
                     .await
                     .is_err()
                 {
-                    // Dropping the connection ends the greetd session, so a
-                    // wedged conversation can't outlive the cancel.
+                    // Reconnect on the next command. Closing the socket does
+                    // not guarantee greetd has torn down its PAM session.
                     client = None;
                 }
             }
@@ -108,9 +110,8 @@ async fn run_actor_with<E, C, Fut>(
         .await
         {
             Ok(result) => result,
-            // Hunger guard: the peer accepted our request but never answered.
-            // Dropping the client ends the session and makes the next
-            // command reconnect fresh.
+            // The peer did not answer. The next command gets a new socket;
+            // greetd may still have the previous session open.
             Err(_elapsed) => {
                 client = None;
                 emit(
@@ -329,7 +330,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wedged_cancel_drops_the_connection_and_unblocks_the_next_attempt() {
+    async fn wedged_cancel_reconnects_for_the_next_request() {
         let path = sock("cancel-timeout");
         let listener = UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
@@ -339,8 +340,8 @@ mod tests {
                 Request::CreateSession { .. }
             ));
             Response::Success.write_to(&mut stream).await.unwrap();
-            // Never answer the cancel: the actor must give up on its own and
-            // drop the connection, which ends the greetd session.
+            // Never answer the cancel. This mock observes the actor's socket
+            // lifecycle; it does not model greetd's PAM worker teardown.
             assert!(matches!(
                 Request::read_from(&mut stream).await.unwrap(),
                 Request::CancelSession

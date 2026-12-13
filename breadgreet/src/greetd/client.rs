@@ -114,9 +114,8 @@ impl Client {
     }
 
     /// Aborts an in-progress login flow (e.g. the user hit Escape). Per the
-    /// protocol this can only be called before `StartSession`; best-effort,
-    /// errors here don't matter to the caller since the flow is being torn
-    /// down either way.
+    /// protocol this can only be called before `StartSession`. Best effort:
+    /// the caller invalidates the local attempt regardless of the reply.
     pub async fn cancel_session(&mut self) {
         if Request::CancelSession
             .write_to(&mut self.stream)

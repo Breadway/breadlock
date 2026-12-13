@@ -61,9 +61,10 @@ With the optional greetd PAM integration enabled, select an account (or
 enter its username), then click **Use face unlock**. The camera stays off
 until you click the button. You can instead type your password and press
 Enter as usual. A missed or unavailable scan returns to the password
-prompt without recording a wrong password. A cancelled scan is reported
-separately. Escape cancels sign-in: any result from the cancelled scan is
-ignored. The matcher runs in its own process, which is killed when it exceeds
+prompt without recording a wrong password. Escape cancels the greeter's
+attempt immediately; any later result from that attempt is ignored. greetd
+can still wait for the running PAM scan to return before processing the cancel.
+The matcher runs in its own process, which is killed when it exceeds
 the scan timeout (8 seconds by default, `scan_timeout_ms=` on the PAM line),
 so a wedged camera driver cannot hold up later sign-ins.
 
@@ -79,14 +80,18 @@ so a wedged camera driver cannot hold up later sign-ins.
    outside PAM's normal module directory.
 3. Keep a spare authenticated VT available. Back up `/etc/pam.d/greetd` and
    review the packaged Arch example at
-   `/usr/share/breadlock/greetd-face.pam` against it. The new
-   `pam_breadgreet_face.so` line goes after the local-login guards and
-   before the password stack, with `[success=done abort=die default=ignore]`
-   (the example does this): a match ends the auth phase, a miss or a password
-   falls through, and a cancelled conversation stops instead of writing a
-   faillock entry. Preserve the existing account and session rules, then try
-   face and password sign-in. The button only appears if the PAM policy
-   offers method selection.
+   `/usr/share/breadlock/greetd-face.pam` against it. After the local-login
+   guards, a face match skips the password substack and goes through
+   `pam_env` and `pam_faillock authsucc`, as Arch's `system-auth` does on a
+   password success. A miss or password selection still runs the password
+   substack, including its own faillock handling. A cancelled conversation
+   stops before that substack can write a faillock entry. Preserve the
+   existing account and session rules for both methods. Put additional auth
+   controls that must apply to both methods before the selector or after the
+   last auth line in the example; keep the jump offsets and `substack`
+   boundary intact. Try both methods after changing the policy. The button
+   only appears if the PAM policy offers method selection. Pressing Enter
+   with an empty password field does not submit an attempt.
 4. To disable face sign-in, restore the original `/etc/pam.d/greetd` and
    start a new login attempt. Password authentication does not depend on
    Howdy, and no changes are required to `system-auth` or `sudo`.

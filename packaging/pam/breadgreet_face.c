@@ -5,10 +5,12 @@
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "face_control.h"
@@ -49,8 +51,7 @@ static int face_marked(pam_handle_t *face)
     int marked = 0;
     char **env = pam_getenvlist(face);
     for (char **item = env; item != NULL && *item != NULL; item++) {
-        if (strncmp(*item, BREADGREET_FACE_MATCHED_ENV "=",
-                    strlen(BREADGREET_FACE_MATCHED_ENV) + 1) == 0)
+        if (strcmp(*item, BREADGREET_FACE_MATCHED_ENV "=1") == 0)
             marked = 1;
         free(*item);
     }
@@ -74,13 +75,22 @@ static int run_matcher(const char *username, const char *confdir)
     return result == PAM_CONV_ERR ? SCAN_INCOMPLETE : SCAN_MISSED;
 }
 
+static int64_t monotonic_ns(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1;
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
 /* Run the matcher in its own process group so a wedged camera read can be
    killed instead of holding greetd's PAM worker (and every later sign-in)
    forever. Returns SCAN_MISSED on any failure or timeout. */
 static int bounded_matcher(const char *username, const char *confdir, int timeout_ms)
 {
+    int64_t start = monotonic_ns();
     int fds[2];
-    if (pipe(fds) != 0)
+    if (start < 0 || pipe(fds) != 0)
         return SCAN_MISSED;
     pid_t pid = fork();
     if (pid < 0) {
@@ -101,14 +111,32 @@ static int bounded_matcher(const char *username, const char *confdir, int timeou
     setpgid(pid, pid);
 
     struct pollfd pfd = {.fd = fds[0], .events = POLLIN};
-    int ready = poll(&pfd, 1, timeout_ms);
+    int64_t deadline = start + (int64_t)timeout_ms * 1000000;
+    int ready = 0;
+    for (;;) {
+        int64_t now = monotonic_ns();
+        if (now < 0 || now >= deadline)
+            break;
+        /* Round up to poll's millisecond resolution. After a signal or a
+           timeout, check the original deadline before waiting again. */
+        int remaining_ms = (int)((deadline - now + 999999) / 1000000);
+        ready = poll(&pfd, 1, remaining_ms);
+        if (ready > 0 || (ready < 0 && errno != EINTR))
+            break;
+        ready = 0;
+    }
     int code = SCAN_MISSED;
-    if (ready == 1) {
+    if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
         unsigned char byte = SCAN_MISSED;
-        if (read(fds[0], &byte, 1) == 1)
+        ssize_t received;
+        do {
+            received = read(fds[0], &byte, 1);
+        } while (received < 0 && errno == EINTR);
+        if (received == 1)
             code = byte;
-    } else if (ready == 0) {
-        /* Also kills Howdy's Python compare process in the same group. */
+    } else {
+        /* The deadline expired or the wait failed. Also kills Howdy's
+           Python compare process in the same group. */
         kill(-pid, SIGKILL);
     }
     close(fds[0]);
