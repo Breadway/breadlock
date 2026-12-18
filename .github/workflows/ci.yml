@@ -4,9 +4,9 @@ name: CI
 # steps on ubuntu-latest, with the pinned Rust 1.96.0 toolchain
 # (matching the hestia host) and the ubuntu equivalents of the Arch
 # build deps (libgit2, openssl, pam, wayland, libxkbcommon, gtk4).
-# actions/checkout replaces the manual fail-closed fetch; the
-# workflow-checkout regression script still runs against the
-# Forgejo workflow in-tree during the dual-run.
+# actions/checkout replaces the manual fail-closed fetch. The
+# workflow-checkout regression script guarded the Forgejo-specific
+# checkout and is removed with the Forgejo workflow.
 on:
   push:
     branches: ['feature/**', 'fix/**', 'main']
@@ -34,16 +34,6 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Workflow checkout regression
-        run: |
-          set -euo pipefail
-          pip install pyyaml
-          python3 ci/test-workflow-checkout.py
 
       - name: Format (rustfmt --check)
         run: cargo fmt --all -- --check
