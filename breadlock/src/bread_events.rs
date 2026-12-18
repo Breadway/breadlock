@@ -52,30 +52,34 @@ pub fn enter_lock_process() -> LockerRunningGuard {
 }
 
 pub fn emit_locked() {
-    BreadClient::connect(APP_ID).emit("bread.lock.locked", serde_json::json!({}));
+    BreadClient::connect_without_bug_reporting(APP_ID)
+        .emit("bread.lock.locked", serde_json::json!({}));
 }
 
 pub fn emit_unlocked() {
-    BreadClient::connect(APP_ID).emit("bread.lock.unlocked", serde_json::json!({}));
+    BreadClient::connect_without_bug_reporting(APP_ID)
+        .emit("bread.lock.unlocked", serde_json::json!({}));
 }
 
 pub fn emit_lock_done() {
-    BreadClient::connect(APP_ID).emit("bread.lock.lock.done", serde_json::json!({}));
+    BreadClient::connect_without_bug_reporting(APP_ID)
+        .emit("bread.lock.lock.done", serde_json::json!({}));
 }
 
 pub fn emit_lock_failed(error: &str) {
-    BreadClient::connect(APP_ID).emit(
+    BreadClient::connect_without_bug_reporting(APP_ID).emit(
         "bread.lock.lock.failed",
         serde_json::json!({ "error": error }),
     );
 }
 
 pub fn emit_unlock_done() {
-    BreadClient::connect(APP_ID).emit("bread.lock.unlock.done", serde_json::json!({}));
+    BreadClient::connect_without_bug_reporting(APP_ID)
+        .emit("bread.lock.unlock.done", serde_json::json!({}));
 }
 
 pub fn emit_unlock_failed(error: &str) {
-    BreadClient::connect(APP_ID).emit(
+    BreadClient::connect_without_bug_reporting(APP_ID).emit(
         "bread.lock.unlock.failed",
         serde_json::json!({ "error": error }),
     );
@@ -192,7 +196,7 @@ fn handle_command_with(event: &BreadEvent, on_lock: impl FnOnce(), on_unlock: im
 /// Subscribe to commands addressed to this app. Keep the handle alive
 /// for as long as this process should honor them.
 pub fn subscribe_commands() -> Subscription {
-    BreadClient::connect(APP_ID).subscribe("bread.command.lock.**", |event| {
+    BreadClient::connect_without_bug_reporting(APP_ID).subscribe("bread.command.lock.**", |event| {
         handle_command(&event);
     })
 }

@@ -1,6 +1,7 @@
 mod auth;
 mod background;
 mod bread_events;
+mod breadbug;
 mod config;
 mod gpu;
 mod input;
@@ -67,6 +68,12 @@ fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
+    breadbug::enable(
+        bread_events::APP_ID,
+        breadbug::normal_options(env!("CARGO_PKG_VERSION")),
+        "BREADLOCK_TEST_PANIC_AFTER_TICKS",
+    );
+
     match parse_mode(std::env::args().skip(1)) {
         Ok(Mode::Lock) => run_lock(),
         Ok(Mode::Listen) => run_listen(),
@@ -114,7 +121,8 @@ fn run_listen() {
     let _commands = bread_events::subscribe_commands();
     tracing::info!("listening for bread.command.lock.lock / unlock");
     loop {
-        std::thread::sleep(Duration::from_secs(3600));
+        breadbug::tick();
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -346,6 +354,7 @@ fn run_lock() {
         .insert_source(
             Timer::from_duration(Duration::from_secs(1)),
             move |_, _, state| {
+                breadbug::tick();
                 state.redraw_all(&qh);
                 TimeoutAction::ToDuration(Duration::from_secs(1))
             },
