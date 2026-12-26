@@ -103,6 +103,11 @@ pub struct AppState {
     pub text_renderer: breadlock_ui::painter::TextRenderer,
 
     pub username: String,
+    /// The letter in the avatar.
+    pub initial: String,
+    /// The clock moves out of the bar and back. Knead does that itself, with
+    /// the desktop behind it.
+    pub clock_travels: bool,
     /// Wrapped in `Zeroizing` so the buffer is wiped on every drop/replace
     /// (e.g. when `submit()` swaps in a fresh one) rather than just
     /// deallocated with the password bytes left sitting in freed heap
@@ -153,12 +158,6 @@ pub struct AppState {
     /// The `auth_state` from the last frame; a change resets the status
     /// slide-in so a freshly appearing status rises in instead of popping.
     pub last_auth_state: AuthState,
-    /// When the current idle-breath window started (glow pulse). `None`
-    /// between breaths.
-    pub breathe_started: Option<Instant>,
-    /// When the next idle-breath window is due; the 1s clock tick arms the
-    /// animation timer once it's due, so idle CPU stays near zero.
-    pub breathe_next_at: Option<Instant>,
     /// True while a ~16ms animation timer is registered on the event loop.
     pub anim_timer_armed: bool,
 
@@ -216,42 +215,26 @@ impl AppState {
             self.status_anim_started = Some(now);
             self.last_auth_state = self.auth_state;
         }
-        // Idle breath: one sine hump over the active window. When the window
-        // ends, schedule the next one a full period out (the 1s clock tick
-        // re-arms the animation timer once it's due).
-        let breathe_t = if let Some(started) = self.breathe_started {
-            let p = render::unit_progress(started, render::BREATHE_ACTIVE_MS);
-            if p >= 1.0 {
-                self.breathe_started = None;
-                self.breathe_next_at =
-                    Some(started + Duration::from_millis(render::BREATHE_PERIOD_MS));
-                0.0
-            } else {
-                render::breathe_envelope(p)
-            }
-        } else {
-            0.0
+        let checking_s = match self.auth_state {
+            AuthState::Checking => self.checking_started.map(|t| t.elapsed().as_secs_f32()),
+            _ => None,
         };
-        // While a PAM check runs, the status dots tick to signal progress.
+        let breathes = self.config.animation.breathe;
         let status_text = match self.auth_state {
-            AuthState::Checking => {
-                let started = self.checking_started.unwrap_or(now);
-                Some(format!("Checking{}", checking_dots(started)))
-            }
+            AuthState::Checking => (!breathes).then(|| "Checking…".to_string()),
             AuthState::Failed => {
                 // Repeat failures get a counter so the user can tell the
-                // locker apart from a stuck/corrupt one ("Wrong password"
-                // alone reads identically every time).
+                // locker apart from a stuck/corrupt one.
                 let n = self.failed_attempts.max(1);
                 Some(if n > 1 {
-                    format!("Wrong password: {n} failed attempts")
+                    format!("That password didn't work. {n} tries so far.")
                 } else {
-                    "Wrong password".to_string()
+                    "That password didn't work. Try again.".to_string()
                 })
             }
-            AuthState::AccountInvalid => Some("Account locked or expired".to_string()),
+            AuthState::AccountInvalid => Some("This account is locked or has expired.".to_string()),
             AuthState::ConfigError => Some(
-                "PAM config error: check logs (breadlock service not set up correctly)".to_string(),
+                "Passwords can't be checked: breadlock is not set up. See its log.".to_string(),
             ),
             AuthState::Idle => None,
         };
@@ -283,7 +266,7 @@ impl AppState {
         };
         let status_t = self
             .status_anim_started
-            .map(|t| render::unit_progress(t, render::STATUS_SLIDE_MS))
+            .map(|t| render::unit_progress(t, render::STATUS_FADE_MS))
             .unwrap_or(1.0);
 
         // Minute rollover: keep the previous clock text in `clock_from`
@@ -313,6 +296,7 @@ impl AppState {
             .unwrap_or(0.0);
         let unlock_t = self
             .unlocking
+            .filter(|_| self.clock_travels)
             .map(|t| render::unit_progress(t, render::UNLOCK_MS))
             .unwrap_or(0.0);
         let failed_t = self
@@ -331,30 +315,31 @@ impl AppState {
         };
 
         let output_palette = self.palette_for_surface(surface);
+        let shown = |s: &&LockSurface| s.surface.wl_surface() == surface.wl_surface();
+        let scale = self.surfaces.iter().find(shown).map_or(1, |s| s.scale) as f32;
         let inputs = render::FrameInputs {
             width,
             height,
+            scale,
             background: &self.background,
             palette: &output_palette,
             font_family: &self.config.appearance.font.family,
             clock_text: &clock_text,
             date_text: &date_text,
             clock_old,
+            clock_travels: self.clock_travels,
+            initial: &self.initial,
             password_len,
             password: &self.password,
             reveal: self.reveal_held,
             caps_lock: self.caps_lock,
             layout_index: self.layout_index,
             idle_dim,
-            failed: matches!(
-                self.auth_state,
-                AuthState::Failed | AuthState::AccountInvalid | AuthState::ConfigError
-            ),
             failed_t,
             dot_pop_t,
             keystroke_age: self.last_keystroke.map(|t| t.elapsed().as_secs_f32()),
             t_secs: self.started.elapsed().as_secs_f32(),
-            breathe_t,
+            checking_s: checking_s.filter(|_| breathes),
             status_t,
             status_text: status_text.as_deref(),
             info_text: &info_text,
@@ -569,9 +554,27 @@ impl AppState {
             .unwrap_or(true)
     }
 
+    /// Where the compositor uncovers the desktop itself, there is no wait.
+    fn unlock_time(&self) -> Duration {
+        Duration::from_millis(if self.clock_travels {
+            render::UNLOCK_MS
+        } else {
+            0
+        })
+    }
+
+    /// Called every second. Nothing is drawn if it would look the same.
+    pub fn tick(&mut self, qh: &QueueHandle<Self>) {
+        let format = &self.config.appearance.clock.format;
+        let now = chrono::Local::now().format(format).to_string();
+        if now != self.last_clock_text || self.idle_dim_in_progress() || self.unlocking.is_some() {
+            self.redraw_all(qh);
+        }
+    }
+
     fn unlock_in_progress(&self) -> bool {
         self.unlocking
-            .map(|t| t.elapsed() < Duration::from_millis(render::UNLOCK_MS))
+            .map(|t| t.elapsed() < self.unlock_time())
             .unwrap_or(false)
     }
 
@@ -596,24 +599,7 @@ impl AppState {
 
     fn status_slide_in_progress(&self) -> bool {
         self.status_anim_started
-            .map(|t| t.elapsed() < Duration::from_millis(render::STATUS_SLIDE_MS))
-            .unwrap_or(false)
-    }
-
-    fn breathe_in_progress(&self) -> bool {
-        self.breathe_started.is_some()
-    }
-
-    /// An idle breath is due when the cycle timer says so (and no breath is
-    /// already running). The 1s clock tick calls `redraw_all`, which arms the
-    /// animation timer through here, so the screen stays asleep between
-    /// breaths.
-    fn breathe_due(&self) -> bool {
-        if !self.config.animation.breathe || self.breathe_started.is_some() {
-            return false;
-        }
-        self.breathe_next_at
-            .map(|t| Instant::now() >= t)
+            .map(|t| t.elapsed() < Duration::from_millis(render::STATUS_FADE_MS))
             .unwrap_or(false)
     }
 
@@ -640,9 +626,9 @@ impl AppState {
     }
 
     /// Any effect still running that needs the animation timer: the fast ones
-    /// (entrance, unlock flash+fade, shake, dot pop, clock rollover, status
-    /// slide, a live PAM check) plus the slow ones (idle breath, Ken Burns
-    /// pan, idle dim ramp, caret blink) which run at a reduced cadence; see
+    /// (entrance, unlock, shake, dot pop, clock rollover, status
+    /// slide, a live PAM check) plus the slow ones (Ken Burns pan, idle
+    /// dim ramp, caret blink) which run at a reduced cadence; see
     /// `tick_animation`.
     fn anim_in_progress(&self) -> bool {
         self.unlocking.is_some()
@@ -651,8 +637,6 @@ impl AppState {
             || self.dot_pop_in_progress()
             || self.clock_fade_in_progress()
             || self.status_slide_in_progress()
-            || self.breathe_in_progress()
-            || self.breathe_due()
             || self.auth_state == AuthState::Checking
             || self.background.ken_burns()
             || self.idle_dim_in_progress()
@@ -663,11 +647,6 @@ impl AppState {
     fn arm_anim_if_needed(&mut self, qh: &QueueHandle<Self>) {
         if self.anim_timer_armed || !self.anim_in_progress() {
             return;
-        }
-        // A breath that's due starts its window now, so the first ticked
-        // frame already shows the start of the hump.
-        if self.breathe_due() {
-            self.breathe_started = Some(Instant::now());
         }
         self.anim_timer_armed = true;
         let qh = qh.clone();
@@ -685,7 +664,7 @@ impl AppState {
     }
 
     /// A 60 fps animation is in flight (everything except the slow idle
-    /// effects: idle breath, Ken Burns pan, idle dim, caret blink). Drives
+    /// effects: Ken Burns pan, idle dim, caret blink). Drives
     /// both the timer cadence and whether background frames get sub-pixel
     /// panning.
     fn fast_anim_in_progress(&self) -> bool {
@@ -704,7 +683,7 @@ impl AppState {
             self.anim_timer_armed = false;
             TimeoutAction::Drop
         } else if self.anim_in_progress() {
-            // Slow effects (idle breath, Ken Burns, dim, caret) don't need
+            // Slow effects (Ken Burns, dim, caret) don't need
             // 60fps: halve the redraw cost for them. Everything else stays
             // at ~60Hz.
             let fast = self.fast_anim_in_progress();
@@ -725,7 +704,7 @@ impl AppState {
         let Some(started) = self.unlocking else {
             return;
         };
-        if started.elapsed() < Duration::from_millis(render::UNLOCK_MS) {
+        if started.elapsed() < self.unlock_time() {
             return;
         }
         if let Some(lock) = self.session_lock.take() {
@@ -765,17 +744,6 @@ impl AppState {
     }
 }
 
-/// The animated ellipsis for the "Checking" status while a PAM check runs:
-/// cycles "", ".", "..", "…" every ~500ms (driven by time since `started`).
-fn checking_dots(started: Instant) -> &'static str {
-    match (started.elapsed().as_secs_f32() * 2.0) as usize % 4 {
-        0 => "",
-        1 => ".",
-        2 => "..",
-        _ => "…",
-    }
-}
-
 /// A fail-clear timer only fires if its captured generation is still current
 /// and the UI is still in a fail-style state.
 fn fail_timer_applies(timer_gen: u64, current_gen: u64, auth: AuthState) -> bool {
@@ -802,18 +770,6 @@ impl ProvidesRegistryState for AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn checking_dots_with_stale_instant_is_not_empty() {
-        let started = Instant::now() - Duration::from_millis(750);
-        assert_ne!(checking_dots(started), "");
-    }
-
-    #[test]
-    fn checking_dots_at_now_is_empty_or_dot() {
-        // Fresh Instant: elapsed ≈ 0 → "".
-        assert_eq!(checking_dots(Instant::now()), "");
-    }
 
     #[test]
     fn fail_timer_ignores_stale_generation() {

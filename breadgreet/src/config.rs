@@ -1,9 +1,6 @@
-use breadlock_ui::config::{Appearance, Background, BackgroundMode};
+use breadlock_ui::config::Appearance;
 use serde::Deserialize;
 use std::path::PathBuf;
-
-/// Shipped by BOS.
-const WALLPAPER: &str = "/usr/share/backgrounds/bos/bread-background.png";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -35,6 +32,9 @@ pub struct Sessions {
     /// `.desktop` file stem (without extension) to pre-select in the picker.
     /// Falls back to the first discovered session if this stem is missing.
     pub default: String,
+    /// File stems of sessions to leave out, such as desktops that are only
+    /// there because another package needs them.
+    pub hide: Vec<String>,
 }
 
 impl Default for Sessions {
@@ -43,6 +43,7 @@ impl Default for Sessions {
             wayland_dirs: vec!["/usr/share/wayland-sessions".to_string()],
             xsessions_dirs: vec!["/usr/share/xsessions".to_string()],
             default: "bos".to_string(),
+            hide: Vec::new(),
         }
     }
 }
@@ -65,21 +66,7 @@ pub fn load() -> Config {
 fn load_with_override(explicit: Option<std::ffi::OsString>) -> Config {
     let path = config_path(explicit);
     let mut config: Config = breadlock_ui::config::load_or_default(&path);
-    // Without a choice of its own it is the BOS wallpaper, out of focus.
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let table: toml::Table = text.parse().unwrap_or_default();
-    if !table.contains_key("background") && std::path::Path::new(WALLPAPER).exists() {
-        config.appearance.background = Background {
-            mode: BackgroundMode::Image,
-            path: WALLPAPER.into(),
-            blur: true,
-            ken_burns: false,
-        };
-    }
-    let has_date = |t: &toml::Table| t.get("clock").and_then(|c| c.get("date_format")).is_some();
-    if !has_date(&table) {
-        config.appearance.clock.date_format = "%A %-d %B".into();
-    }
+    config.appearance.or_wallpaper(&path);
     config
 }
 
@@ -108,6 +95,7 @@ fn xdg_config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use breadlock_ui::config::BackgroundMode;
 
     #[test]
     fn default_sessions_match_standard_greetd_dirs() {

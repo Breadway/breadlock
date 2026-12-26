@@ -5,7 +5,6 @@
 //! instead and doesn't need a font-shaping stack.
 
 pub use bread_theme::tokens;
-pub use cosmic_text::Weight;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
 use std::collections::HashMap;
 use tiny_skia::{Path, PathBuilder, Pixmap, PremultipliedColorU8};
@@ -14,16 +13,19 @@ use tiny_skia::{Path, PathBuilder, Pixmap, PremultipliedColorU8};
 /// half the shorter side (a degenerate radius would otherwise self-intersect).
 pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<Path> {
     let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
+    // How far the handles of a quarter circle reach.
+    let k = r * (1.0 - 0.552_284_8);
+    let (right, bottom) = (x + w, y + h);
     let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.quad_to(x + w, y, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.quad_to(x + w, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(right - r, y);
+    pb.cubic_to(right - k, y, right, y + k, right, y + r);
+    pb.line_to(right, bottom - r);
+    pb.cubic_to(right, bottom - k, right - k, bottom, right - r, bottom);
+    pb.line_to(x + r, bottom);
+    pb.cubic_to(x + k, bottom, x, bottom - k, x, bottom - r);
     pb.line_to(x, y + r);
-    pb.quad_to(x, y, x + r, y);
+    pb.cubic_to(x, y + k, x + k, y, x + r, y);
     pb.close();
     pb.finish()
 }
@@ -35,9 +37,9 @@ pub struct TextRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     /// Exact glyph-pixel span `(top, height)` per unique `(text, family,
-    /// size, weight)`; see [`Self::measure_box`]. Keyed by size in
+    /// size, spacing)`; see [`Self::measure_box`]. Keyed by size in
     /// centipixels so fractional sizes don't thrash the cache.
-    boxes: HashMap<(String, String, u32, u16), (f32, f32)>,
+    boxes: HashMap<(String, String, u32, i32), (f32, f32)>,
     /// Whether `Family::Name(family)` resolved to an installed face. Missing
     /// families fall back to `Family::SansSerif` instead of panicking or
     /// drawing tofu; the result is cached so we don't scan fontdb every frame.
@@ -90,7 +92,7 @@ impl TextRenderer {
         family: &str,
         size_px: f32,
         max_width: f32,
-        weight: Weight,
+        spacing: f32,
     ) -> Buffer {
         // cosmic-text panics if `metrics.font_size` is zero; callers may pass a
         // scaled-to-zero size during the pill's appear overshoot at t=0.
@@ -100,7 +102,7 @@ impl TextRenderer {
         buffer.set_size(&mut self.font_system, Some(max_width), Some(size_px * 2.0));
         let attrs = Attrs::new()
             .family(self.resolve_family(family))
-            .weight(weight);
+            .letter_spacing(spacing);
         buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced);
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
@@ -118,29 +120,29 @@ impl TextRenderer {
     /// (clock per minute, date per day, static hints once), so the one-off
     /// cost is negligible and the result is correct for any font.
     pub fn measure_box(&mut self, text: &str, family: &str, size_px: f32) -> (f32, f32) {
-        self.measure_box_weighted(text, family, size_px, Weight::NORMAL)
+        self.measure_box_spaced(text, family, size_px, 0.0)
     }
 
-    /// Like [`Self::measure_box`] with an explicit font weight (the clock
-    /// uses [`Weight::BOLD`] / 700).
-    pub fn measure_box_weighted(
+    /// Like [`Self::measure_box`] with space between the letters, as a part of
+    /// their size.
+    pub fn measure_box_spaced(
         &mut self,
         text: &str,
         family: &str,
         size_px: f32,
-        weight: Weight,
+        spacing: f32,
     ) -> (f32, f32) {
         let key = (
             text.to_string(),
             family.to_string(),
             (size_px * 100.0) as u32,
-            weight.0,
+            (spacing * 1000.0) as i32,
         );
         if let Some(b) = self.boxes.get(&key) {
             return *b;
         }
         let w = self
-            .measure_line_weighted(text, family, size_px, weight)
+            .measure_line_spaced(text, family, size_px, spacing)
             .ceil()
             .max(1.0) as u32;
         let h = (size_px * 1.5).ceil().max(1.0) as u32;
@@ -148,7 +150,7 @@ impl TextRenderer {
             Some(p) => p,
             None => return (0.0, size_px),
         };
-        self.draw_line_weighted(
+        self.draw_line_spaced(
             &mut probe,
             text,
             family,
@@ -156,7 +158,7 @@ impl TextRenderer {
             tiny_skia::Color::WHITE,
             0.0,
             0.0,
-            weight,
+            spacing,
         );
         let (mut top, mut bottom) = (h as f32, 0.0f32);
         for y in 0..h {
@@ -179,17 +181,17 @@ impl TextRenderer {
     /// Width in pixels `text` would occupy if drawn via [`Self::draw_line`]
     /// with the same `family`/`size_px`; use to center text before drawing.
     pub fn measure_line(&mut self, text: &str, family: &str, size_px: f32) -> f32 {
-        self.measure_line_weighted(text, family, size_px, Weight::NORMAL)
+        self.measure_line_spaced(text, family, size_px, 0.0)
     }
 
-    pub fn measure_line_weighted(
+    pub fn measure_line_spaced(
         &mut self,
         text: &str,
         family: &str,
         size_px: f32,
-        weight: Weight,
+        spacing: f32,
     ) -> f32 {
-        let buffer = self.shape_line(text, family, size_px, f32::INFINITY, weight);
+        let buffer = self.shape_line(text, family, size_px, f32::INFINITY, spacing);
         buffer
             .layout_runs()
             .map(|run| run.line_w)
@@ -212,20 +214,13 @@ impl TextRenderer {
         origin_x: f32,
         origin_y: f32,
     ) {
-        self.draw_line_weighted(
-            pixmap,
-            text,
-            family,
-            size_px,
-            color,
-            origin_x,
-            origin_y,
-            Weight::NORMAL,
+        self.draw_line_spaced(
+            pixmap, text, family, size_px, color, origin_x, origin_y, 0.0,
         );
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_line_weighted(
+    pub fn draw_line_spaced(
         &mut self,
         pixmap: &mut Pixmap,
         text: &str,
@@ -234,12 +229,12 @@ impl TextRenderer {
         color: tiny_skia::Color,
         origin_x: f32,
         origin_y: f32,
-        weight: Weight,
+        spacing: f32,
     ) {
         // Infinite width so this agrees with [`Self::measure_line`] (a finite
         // width would wrap, and centering from the unwrapped measure then
         // goes negative). Overflow is clipped at blit time.
-        let buffer = self.shape_line(text, family, size_px, f32::INFINITY, weight);
+        let buffer = self.shape_line(text, family, size_px, f32::INFINITY, spacing);
 
         let c8 = color.to_color_u8();
         // cosmic-text's glyph-Mask rendering drops the base color's alpha
