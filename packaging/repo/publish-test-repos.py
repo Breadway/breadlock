@@ -53,24 +53,47 @@ def sign(path):
 
 
 def repo_add(work, repo, package):
-    args = [f"{repo}.db.tar.gz", package]
+    args = [f"{repo}.db.tar.gz"] + ([package] if package else [])
     if shutil.which("repo-add"):
         subprocess.run(["repo-add", "-q", *args], cwd=work, check=True)
     else:
-        subprocess.run(["docker", "run", "--rm", "--network", "none", "--user",
-                        f"{os.getuid()}:{os.getgid()}", "-v", f"{work}:/repo", "-w", "/repo",
-                        IMAGE, "repo-add", "-q", *args], check=True)
+        # The bare Arch image has no libarchive, which repo-add needs.
+        env = dict(os.environ, BREAD_TASK_PREFIX="breadlock-repo-")
+        subprocess.run(["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+                        "-v", f"{work}:/repo", "-w", "/repo", IMAGE, "bash", "-c",
+                        "pacman -Sy --noconfirm libarchive >/dev/null 2>&1 && "
+                        f"repo-add -q {' '.join(args)}"], check=True, env=env)
 
 
 def publish(track):
     fields = newest(f"breadlock-{track}")
+    repo = f"breadway-{track}"
+    target = DEST / f"arch-{track}" / "x86_64"
     if not fields:
+        # No build yet: publish an empty signed repo so pacman -Sy stays clean.
+        if (target / f"{repo}.db").exists():
+            return
+        target.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            work = Path(temp)
+            repo_add(work, repo, None)
+            files = []
+            for kind in ("db", "files"):
+                archive = work / f"{repo}.{kind}.tar.gz"
+                sign(archive)
+                alias = work / f"{repo}.{kind}"
+                alias.unlink()
+                shutil.copy(archive, alias)
+                shutil.copy(f"{archive}.sig", f"{alias.name}.sig")
+                files += [alias.name, f"{alias.name}.sig"]
+            for file in files:
+                (work / file).chmod(0o644)
+                os.replace(work / file, target / file)
+        print(f"published empty {repo}", flush=True)
         return
     name = fields["FILENAME"]
     if Path(name).name != name or not name.startswith("breadlock-"):
         raise ValueError(f"unexpected filename {name!r}")
-    repo = f"breadway-{track}"
-    target = DEST / f"arch-{track}" / "x86_64"
     target.mkdir(parents=True, exist_ok=True)
     if (target / name).exists() and (target / f"{repo}.db").exists():
         return
