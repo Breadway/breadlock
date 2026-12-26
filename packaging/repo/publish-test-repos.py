@@ -86,7 +86,7 @@ def publish(track):
                 alias = work / f"{repo}.{kind}"
                 alias.unlink()
                 shutil.copy(archive, alias)
-                shutil.copy(f"{archive}.sig", f"{alias.name}.sig")
+                shutil.copy(f"{archive}.sig", f"{alias}.sig")
                 files += [alias.name, f"{alias.name}.sig"]
             for file in files:
                 (work / file).chmod(0o644)
