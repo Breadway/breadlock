@@ -62,7 +62,7 @@ def repo_add(work, repo, package):
         # Root in the container: pacman cannot refresh its db as another user.
         subprocess.run(["docker", "run", "--rm",
                         "-v", f"{work}:/repo", "-w", "/repo", IMAGE, "bash", "-c",
-                        "pacman -Sy --noconfirm libarchive >/dev/null 2>&1 && "
+                        "pacman -Sy --noconfirm libarchive >/dev/null 2>&1; "
                         f"repo-add -q {' '.join(args)} && "
                         f"chown -R {os.getuid()}:{os.getgid()} /repo"], check=True, env=env)
 
