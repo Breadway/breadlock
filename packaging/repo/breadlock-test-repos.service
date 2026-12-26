@@ -1,0 +1,6 @@
+[Unit]
+Description=Sign and publish breadlock dev and beta pacman repos
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/breadway/publish-test-repos.py

@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for new breadlock dev and beta builds
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

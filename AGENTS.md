@@ -7,16 +7,25 @@ Scope: this file covers *repo hygiene*: branching, remotes, CI, cleanup. It is n
 - This replaced an earlier three-branch (`dev`/`beta`/`main`) model after `main` silently rotted across the ecosystem. Don't recreate those branches.
 
 ## Channel
-- **Pacman-only, permanently.** There is no `bakery.toml` on purpose: breadlock installs a root-owned `/etc/pam.d/breadlock` PAM service (and `breadgreet` is a greetd greeter). Bakery has no privileged-install path. Do not add `bakery.toml`.
-- Releases are `v*` tags. `.forgejo/workflows/package.yml` builds the `[breadway]` pacman package. There are no bakery tracks (`dev`/`beta`/`stable` indexes) for this repo.
+- **Pacman-only, permanently.** There is no `bakery.toml` on purpose: breadlock installs root-owned PAM files (and `breadgreet` is a greetd greeter). Do not add `bakery.toml`. Bakery only delegates to pacman for it.
+- Three tracks, each its own pacman repo:
+
+| Track | Trigger | Version | Repo | Signed |
+|---|---|---|---|---|
+| dev | push to `main` | `X.Y.Zdev<timestamp>` | `breadway-dev` | test key, on Hestia |
+| beta | tag `vX.Y.Z-rc.N` | `X.Y.ZrcN` | `breadway-beta` | test key, on Hestia |
+| stable | tag `vX.Y.Z` | `X.Y.Z` | `breadway` | stable key, offline |
+
+- A stable tag must be on the commit of a release candidate that has been in beta for 3 days (`packaging/check-promotion.sh`).
+- The test key must never sign anything but `breadlock`. See `packaging/repo/`.
 
 ## Remotes
 - `origin`: Forgejo (`git.breadway.dev`, SSH), authoritative. Push here.
 - `github`: GitHub mirror (push-mirror; do not push to it by hand).
 
 ## CI
-- `.forgejo/workflows/package.yml` triggers only on `push: tags: ['v*']`; regular pushes to `main` run nothing. Tag a release to trigger packaging.
-- No build/lint/test CI runs on ordinary commits or PRs; test locally before merging.
+- `.forgejo/workflows/dev-package.yml`, `beta-package.yml` and `package.yml` build and upload one unsigned package each. CI holds no signing key for the test repos.
+- No lint CI runs on ordinary commits or PRs; test locally before merging.
 
 ## Cleanup
 - Delete feature/fix branches (local + remote) once merged. Check with `git branch --merged main`.

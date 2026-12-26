@@ -1,0 +1,23 @@
+name: Dev package
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  package:
+    runs-on: [self-hosted]
+    container:
+      image: archlinux:latest
+    steps:
+      # No actions/checkout: the archlinux image has no Node.
+      - name: Build and publish
+        env:
+          PUBLISH_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          pacman -Sy --noconfirm git
+          git clone "https://git.breadway.dev/${GITHUB_REPOSITORY}.git" /tmp/src
+          cd /tmp/src
+          git checkout -q "${GITHUB_SHA}"
+          bash packaging/ci-package.sh dev
