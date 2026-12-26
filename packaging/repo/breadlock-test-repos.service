@@ -3,4 +3,5 @@ Description=Sign and publish breadlock dev and beta pacman repos
 
 [Service]
 Type=oneshot
+Environment=BREAD_TASK_PREFIX=breadlock-repo-
 ExecStart=/usr/bin/python3 %h/.local/lib/breadway/publish-test-repos.py
