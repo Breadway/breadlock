@@ -131,9 +131,20 @@ async fn run_actor_with<E, C, Fut>(
                 if is_connection_error(&err) {
                     client = None;
                 }
-                emit(attempt, Event::Error(err.to_string()));
+                emit(attempt, Event::Error(in_words(&err)));
             }
         }
+    }
+}
+
+/// PAM's own words for a wrong password help nobody.
+fn in_words(err: &GreetdError) -> String {
+    match err {
+        GreetdError::Greetd {
+            is_auth_error: true,
+            ..
+        } => "That password didn't work. Try again.".into(),
+        other => other.to_string(),
     }
 }
 

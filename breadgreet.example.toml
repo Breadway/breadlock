@@ -5,18 +5,22 @@
 #
 # Every field is optional and defaults to the value shown here.
 
+# Without a [background] table it is the BOS wallpaper with blur, if that is
+# installed. With one, these are the defaults.
 [background]
+# "color" for the plain background colour, or "image"
 mode = "color"
 path = ""
+# Show the image out of focus. It is blurred once, when the greeter starts.
 blur = false
 # Slow Ken Burns pan on image backgrounds (gentle drift + zoom). Opt-in: the
-# background redraws continuously at a low frame rate.
+# background redraws continuously.
 ken_burns = false
 
 [clock]
 format = "%H:%M"
 # strftime format for the date line under the clock; empty string hides it
-date_format = "%A · %b %d"
+date_format = "%A %-d %B"
 
 [font]
 family = "Varela Round"
