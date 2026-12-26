@@ -20,12 +20,12 @@ Scope: this file covers *repo hygiene*: branching, remotes, CI, cleanup. It is n
 - The test key must never sign anything but `breadlock`. See `packaging/repo/`.
 
 ## Remotes
-- `origin`: Forgejo (`git.breadway.dev`, SSH), authoritative. Push here.
-- `github`: GitHub mirror (push-mirror; do not push to it by hand).
+- GitHub (`Breadway/breadlock`) is the source of record: push branches and tags and open pull requests there.
+- Forgejo (`git.breadway.dev`) is a mirror of GitHub. Do not push or merge there; it gets overwritten. It still runs the package workflows and hosts the Arch registry.
 
 ## CI
 - `.forgejo/workflows/dev-package.yml`, `beta-package.yml` and `package.yml` build and upload one unsigned package each. CI holds no signing key for the test repos.
-- No lint CI runs on ordinary commits or PRs; test locally before merging.
+- `.github/workflows/ci.yml` runs the required `check` on GitHub.
 
 ## Cleanup
 - Delete feature/fix branches (local + remote) once merged. Check with `git branch --merged main`.
