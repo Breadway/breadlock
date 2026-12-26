@@ -1,6 +1,9 @@
-use breadlock_ui::config::Appearance;
+use breadlock_ui::config::{Appearance, Background, BackgroundMode};
 use serde::Deserialize;
 use std::path::PathBuf;
+
+/// Shipped by BOS.
+const WALLPAPER: &str = "/usr/share/backgrounds/bos/bread-background.png";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -60,14 +63,35 @@ pub fn load() -> Config {
 /// resolution order is testable without mutating process-global env state
 /// (which parallel `cargo test` threads race on).
 fn load_with_override(explicit: Option<std::ffi::OsString>) -> Config {
+    let path = config_path(explicit);
+    let mut config: Config = breadlock_ui::config::load_or_default(&path);
+    // Without a choice of its own it is the BOS wallpaper, out of focus.
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let table: toml::Table = text.parse().unwrap_or_default();
+    if !table.contains_key("background") && std::path::Path::new(WALLPAPER).exists() {
+        config.appearance.background = Background {
+            mode: BackgroundMode::Image,
+            path: WALLPAPER.into(),
+            blur: true,
+            ken_burns: false,
+        };
+    }
+    let has_date = |t: &toml::Table| t.get("clock").and_then(|c| c.get("date_format")).is_some();
+    if !has_date(&table) {
+        config.appearance.clock.date_format = "%A %-d %B".into();
+    }
+    config
+}
+
+fn config_path(explicit: Option<std::ffi::OsString>) -> PathBuf {
     if let Some(explicit) = explicit {
-        return breadlock_ui::config::load_or_default(std::path::Path::new(&explicit));
+        return explicit.into();
     }
     let system_path = std::path::Path::new("/etc/greetd/breadgreet.toml");
     if system_path.exists() {
-        return breadlock_ui::config::load_or_default(system_path);
+        return system_path.into();
     }
-    breadlock_ui::config::load_or_default(&xdg_config_path())
+    xdg_config_path()
 }
 
 pub(crate) fn xdg_config_dir() -> PathBuf {
@@ -94,6 +118,21 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_background_and_date_stay() {
+        let path =
+            std::env::temp_dir().join(format!("breadgreet-cfg-bg-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "[background]\nmode = \"color\"\n[clock]\ndate_format = \"\"\n",
+        )
+        .unwrap();
+        let cfg = load_with_override(Some(path.clone().into_os_string()));
+        std::fs::remove_file(&path).ok();
+        assert_eq!(cfg.appearance.background.mode, BackgroundMode::Color);
+        assert_eq!(cfg.appearance.clock.date_format, "");
+    }
+
+    #[test]
     fn breadgreet_config_override_wins_over_the_search_path() {
         let path =
             std::env::temp_dir().join(format!("breadgreet-cfg-env-{}.toml", std::process::id()));
@@ -101,5 +140,6 @@ mod tests {
         let cfg = load_with_override(Some(path.clone().into_os_string()));
         std::fs::remove_file(&path).ok();
         assert_eq!(cfg.appearance.clock.format, "%I:%M %p");
+        assert_eq!(cfg.appearance.clock.date_format, "%A %-d %B");
     }
 }

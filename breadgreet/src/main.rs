@@ -3,6 +3,7 @@ mod greetd;
 mod sessions;
 mod theme;
 mod users;
+mod wallpaper;
 
 use greetd::{AuthPrompt, Outcome};
 use gtk4::gdk::Key;
@@ -11,8 +12,8 @@ use gtk4::prelude::*;
 use relm4::prelude::*;
 use tokio::sync::mpsc;
 
-/// Extra zoom beyond plain cover-fit: matches breadlock's `KENBURNS_ZOOM`.
-const KENBURNS_ZOOM: f32 = 1.06;
+/// How long the clock takes to shrink to where the bar's clock will be.
+const LEAVE_MS: u64 = 420;
 
 #[derive(Debug, Clone, Copy)]
 enum Stage {
@@ -85,8 +86,8 @@ struct App {
     status_lbl: gtk4::Label,
     entry: gtk4::Entry,
     face_button: gtk4::Button,
-    card: gtk4::Box,
-    spinner: gtk4::Box,
+    avatar: gtk4::Label,
+    root_box: gtk4::Box,
     stage: Stage,
     /// The name currently being authenticated: typed in [`Stage::Username`],
     /// or the resolved account in auto-user mode.
@@ -129,6 +130,7 @@ impl SimpleComponent for App {
                 #[name = "root_box"]
                 gtk4::Box {
                     set_orientation: gtk4::Orientation::Vertical,
+                    add_css_class: "login-box",
                     set_halign: gtk4::Align::Center,
                     set_valign: gtk4::Align::Center,
                 }
@@ -176,45 +178,35 @@ impl SimpleComponent for App {
         };
         let auto_user = !users.is_empty();
 
-        if config.appearance.background.blur {
-            tracing::warn!(
-                "background.blur is not implemented yet (planned v2 feature, needs a wlr-screencopy \
-                 capture); showing the configured background unblurred"
-            );
-        }
-
         let clock_lbl = gtk4::Label::new(None);
         clock_lbl.add_css_class("login-clock");
 
         let date_lbl = gtk4::Label::new(None);
         date_lbl.add_css_class("login-date");
-        // Spacing below the clock cluster is the accent rule's own top/bottom
-        // margin (see `.login-rule` CSS); only a hair of clock→date gap here.
         if config.appearance.clock.date_format.is_empty() {
             date_lbl.set_visible(false);
         } else {
-            clock_lbl.set_margin_bottom(4);
             date_lbl.set_label(&current_time(&config.appearance.clock.date_format));
         }
 
+        // The first letter of who is logging in.
+        let avatar = gtk4::Label::new(None);
+        avatar.add_css_class("login-avatar");
+        avatar.set_halign(gtk4::Align::Center);
+
         let entry = gtk4::Entry::new();
         entry.add_css_class("login-entry");
-        entry.set_width_chars(24);
-        // A leading glyph that swaps person → key when PAM asks for a secret
-        // (kept in sync in show_auth_entry / reset_auth). In auto-user mode the
-        // entry is only ever the password field, and starts disabled until the
-        // opening `CreateSession` produces a prompt.
+        EntryExt::set_alignment(&entry, 0.5);
+        entry.set_halign(gtk4::Align::Center);
+        // In auto-user mode the entry is only ever the password field, and
+        // starts disabled until the opening `CreateSession` brings a prompt.
         if auto_user {
             entry.set_placeholder_text(Some("Password"));
-            entry.set_primary_icon_name(Some("dialog-password-symbolic"));
             entry.set_visibility(false);
             entry.set_sensitive(false);
         } else {
             entry.set_placeholder_text(Some("Username"));
-            entry.set_primary_icon_name(Some("avatar-default-symbolic"));
         }
-        entry.set_primary_icon_activatable(false);
-        entry.set_primary_icon_sensitive(false);
         {
             let sender = sender.clone();
             entry.connect_activate(move |_| sender.input(AppInput::Submit));
@@ -222,6 +214,7 @@ impl SimpleComponent for App {
 
         let face_button = gtk4::Button::with_label("Use face unlock");
         face_button.add_css_class("login-face");
+        face_button.set_halign(gtk4::Align::Center);
         face_button.set_visible(false);
         {
             let sender = sender.clone();
@@ -230,6 +223,9 @@ impl SimpleComponent for App {
 
         let status_lbl = gtk4::Label::new(None);
         status_lbl.add_css_class("login-status");
+        status_lbl.set_wrap(true);
+        status_lbl.set_max_width_chars(48);
+        status_lbl.set_justify(gtk4::Justification::Center);
 
         if sessions.is_empty() {
             entry.set_sensitive(false);
@@ -237,128 +233,58 @@ impl SimpleComponent for App {
             status_lbl.add_css_class("error");
         }
 
-        let session_widget: gtk4::Widget = if sessions.is_empty() {
-            let session_lbl = gtk4::Label::new(Some("No session found: cannot log in"));
-            session_lbl.add_css_class("login-session");
-            session_lbl.upcast()
-        } else {
+        // At the bottom, out of the way, and only if there is a choice.
+        let session_widget = (sessions.len() > 1).then(|| {
             let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
-            let dropdown = gtk4::DropDown::from_strings(&names);
-            dropdown.set_hexpand(true);
-            dropdown.set_focusable(true);
-            dropdown.set_tooltip_text(Some("Session"));
-            dropdown.update_property(&[gtk4::accessible::Property::Label("Session")]);
+            let dropdown = picker(&names, "Session");
             dropdown.set_selected(selected as u32);
-            {
-                let sender = sender.clone();
-                dropdown.connect_selected_notify(move |dd| {
-                    sender.input(AppInput::SessionSelected(dd.selected()));
-                });
-            }
-            // Wrap the dropdown in the design sketch's `.srow`: a surface pill
-            // with a gradient session glyph on the left (drawn purely in CSS).
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-            row.add_css_class("login-session");
-            row.add_css_class("session-row");
-            let glyph = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            glyph.add_css_class("session-icon");
-            glyph.set_valign(gtk4::Align::Center);
-            row.append(&glyph);
-            row.append(&dropdown);
-            row.upcast()
-        };
+            dropdown.set_valign(gtk4::Align::End);
+            let sender = sender.clone();
+            dropdown.connect_selected_notify(move |dd| {
+                sender.input(AppInput::SessionSelected(dd.selected()));
+            });
+            dropdown
+        });
 
-        // The "who's logging in" row, shown above the password field in auto
-        // mode: a gradient avatar glyph + either the account name (one user) or
-        // a picker (several). Nothing in typed mode: the entry is the field.
-        let user_widget: Option<gtk4::Widget> = if !auto_user {
-            None
-        } else {
-            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-            row.add_css_class("login-user");
-            row.add_css_class("user-row");
-            let glyph = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            glyph.add_css_class("user-icon");
-            glyph.set_valign(gtk4::Align::Center);
-            row.append(&glyph);
-            if users.len() == 1 {
-                let name = gtk4::Label::new(Some(&users[0].display));
-                name.add_css_class("user-name");
-                name.set_halign(gtk4::Align::Start);
-                name.set_hexpand(true);
-                name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                row.append(&name);
-            } else {
-                let labels: Vec<&str> = users.iter().map(|u| u.display.as_str()).collect();
-                let dropdown = gtk4::DropDown::from_strings(&labels);
-                dropdown.set_hexpand(true);
-                dropdown.set_focusable(true);
-                dropdown.set_tooltip_text(Some("User"));
-                dropdown.update_property(&[gtk4::accessible::Property::Label("User")]);
-                {
-                    let sender = sender.clone();
-                    dropdown.connect_selected_notify(move |dd| {
-                        sender.input(AppInput::UserSelected(dd.selected()));
-                    });
-                }
-                row.append(&dropdown);
-            }
-            Some(row.upcast())
-        };
-
-        // A CSS-animated ring (not GtkSpinner) so it matches the design
-        // sketch exactly: 2px track, accent top, shown only while a greetd
-        // request is in flight (see `set_busy`).
-        let spinner = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        spinner.add_css_class("login-spinner");
-        spinner.set_halign(gtk4::Align::Center);
-
-        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        card.add_css_class("login-card");
-        if let Some(w) = &user_widget {
-            card.append(w);
-        }
-        card.append(&entry);
-        card.append(&face_button);
-        card.append(&status_lbl);
-        card.append(&spinner);
-        card.append(&session_widget);
+        // With one account the avatar says enough.
+        let user_widget = (users.len() > 1).then(|| {
+            let names: Vec<&str> = users.iter().map(|u| u.display.as_str()).collect();
+            let dropdown = picker(&names, "User");
+            let sender = sender.clone();
+            dropdown.connect_selected_notify(move |dd| {
+                sender.input(AppInput::UserSelected(dd.selected()));
+            });
+            dropdown
+        });
 
         let widgets = view_output!();
 
-        // Layer the window: wallpaper (main child, bottom) → dim veil → the
-        // clock+card cluster (top). Overlay children stack above the main
-        // child in `add_overlay` order, so the card ends up on top.
+        // Bottom to top: wallpaper, tint, the black it comes out of, the login.
         let bg_area = gtk4::DrawingArea::new();
         bg_area.set_hexpand(true);
         bg_area.set_vexpand(true);
-
-        let veil = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        veil.set_hexpand(true);
-        veil.set_vexpand(true);
-        veil.set_halign(gtk4::Align::Fill);
-        veil.set_valign(gtk4::Align::Fill);
-        veil.set_can_focus(false);
-        veil.add_css_class("login-veil");
-
         widgets.overlay.set_child(Some(&bg_area));
-        // Overlay children stack above the main child in `add_overlay`
-        // order; the last one added is topmost. So the veil goes in first,
-        // then the clock+card cluster on top of it.
-        widgets.overlay.add_overlay(&veil);
+        for class in ["login-veil", "login-dark"] {
+            let layer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            layer.set_can_target(false);
+            layer.set_can_focus(false);
+            layer.add_css_class(class);
+            widgets.overlay.add_overlay(&layer);
+        }
         widgets.overlay.add_overlay(&widgets.root_box);
-
-        // Thin accent rule between the clock cluster and the card, a
-        // signature detail shared with the lock screen; it draws itself in
-        // (scaleX 0→1) via `.login-rule`.
-        let rule = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        rule.add_css_class("login-rule");
-        rule.set_halign(gtk4::Align::Center);
+        if let Some(sessions) = &session_widget {
+            widgets.overlay.add_overlay(sessions);
+        }
 
         widgets.root_box.append(&clock_lbl);
         widgets.root_box.append(&date_lbl);
-        widgets.root_box.append(&rule);
-        widgets.root_box.append(&card);
+        widgets.root_box.append(&avatar);
+        if let Some(users) = &user_widget {
+            widgets.root_box.append(users);
+        }
+        widgets.root_box.append(&entry);
+        widgets.root_box.append(&status_lbl);
+        widgets.root_box.append(&face_button);
 
         {
             let tx = sender.input_sender().clone();
@@ -375,21 +301,18 @@ impl SimpleComponent for App {
             root.add_controller(key);
         }
 
-        // Wallpaper behind the card: cover-fit, Ken Burns pan when enabled
-        // (driven by a frame-clock tick callback), plus an entrance fade+rise.
-        let ken_burns = config.appearance.background.ken_burns;
-        let wallpaper_path = if config.appearance.background.mode
-            == breadlock_ui::config::BackgroundMode::Image
-            && !config.appearance.background.path.is_empty()
+        let background = &config.appearance.background;
+        if background.mode == breadlock_ui::config::BackgroundMode::Image
+            && !background.path.is_empty()
         {
-            Some(config.appearance.background.path.clone())
-        } else {
-            None
-        };
-        setup_wallpaper(&root, &bg_area, wallpaper_path.as_deref(), ken_burns);
-        // Entrance motion (clock rise, rule draw, card pop-in + idle breathe)
-        // is CSS `@keyframes` in theme.rs; GTK4 plays `animation` when a
-        // widget's style is first computed on show.
+            wallpaper::show(
+                &root,
+                &bg_area,
+                &background.path,
+                background.blur,
+                background.ken_burns,
+            );
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         spawn_greetd_actor(cmd_rx, sender.clone());
@@ -405,8 +328,8 @@ impl SimpleComponent for App {
             status_lbl,
             entry,
             face_button,
-            card,
-            spinner,
+            avatar,
+            root_box: widgets.root_box.clone(),
             // Auto mode opens in `Working`; the greeter is already waiting on
             // greetd for the first prompt (kicked by `AutoStart` below).
             stage: if auto_user {
@@ -429,6 +352,7 @@ impl SimpleComponent for App {
         model
             .clock_lbl
             .set_label(&current_time(&model.clock_format));
+        model.show_avatar();
         if auto_user {
             sender.input(AppInput::AutoStart);
         } else if !model.sessions.is_empty() {
@@ -454,9 +378,11 @@ impl SimpleComponent for App {
                 Some(greetd::Event::Error(description)) => self.show_error(&description),
                 Some(greetd::Event::SessionStarted) => {
                     // greetd waits for this process to exit before exec'ing the session.
-                    self.status_lbl.set_label("Starting session…");
-                    relm4::main_application().quit();
-                    std::process::exit(0);
+                    let left = self.leave();
+                    gtk4::glib::timeout_add_local_once(left, || {
+                        relm4::main_application().quit();
+                        std::process::exit(0);
+                    });
                 }
                 None => {}
             },
@@ -485,31 +411,56 @@ impl SimpleComponent for App {
 }
 
 impl App {
-    /// Spinner runs exactly while a greetd request is in flight. Driven from
-    /// one place (the end of `update`) so every path (submit, prompt,
+    /// The avatar breathes exactly while a greetd request is in flight. Driven
+    /// from one place (the end of `update`) so every path (submit, prompt,
     /// cancel, error) stays in sync with `self.stage`.
     fn sync_busy(&self) {
-        let busy = matches!(self.stage, Stage::Working | Stage::Starting);
-        if busy {
-            self.spinner.add_css_class("spinning");
+        if matches!(self.stage, Stage::Working) {
+            self.avatar.add_css_class("busy");
         } else {
-            self.spinner.remove_css_class("spinning");
+            self.avatar.remove_css_class("busy");
         }
     }
 
-    /// One-shot shake on the card, matching the lock screen's wrong-password
-    /// motion. Re-armed each call by dropping the class first (a running
-    /// animation won't restart just from re-adding it).
+    fn show_avatar(&self) {
+        let user = self.users.get(self.user_idx);
+        let name = user.map_or(self.username.as_str(), |u| u.display.as_str());
+        self.avatar.set_label(&initial(name));
+        self.avatar
+            .set_tooltip_text((!name.is_empty()).then_some(name));
+    }
+
+    /// One-shot shake of the field. Re-armed each call by dropping the class
+    /// first (a running animation won't restart just from re-adding it).
     fn flash_error(&self) {
-        self.card.remove_css_class("shake");
-        let card = self.card.clone();
+        self.entry.remove_css_class("shake");
+        let entry = self.entry.clone();
         gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(10), move || {
-            card.add_css_class("shake");
-            let card2 = card.clone();
-            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(420), move || {
-                card2.remove_css_class("shake");
+            entry.add_css_class("shake");
+            let entry = entry.clone();
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+                entry.remove_css_class("shake");
             });
         });
+    }
+
+    /// Everything fades but the clock, which goes to where the bar's will be.
+    /// Returns how long that takes.
+    fn leave(&self) -> std::time::Duration {
+        let animated = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+        let window = self.root_box.root();
+        let bounds = window.and_then(|w| self.clock_lbl.compute_bounds(&w));
+        let Some(bounds) = bounds.filter(|_| animated) else {
+            return std::time::Duration::ZERO;
+        };
+        theme::leave_to(
+            theme::BAR_CLOCK_Y - bounds.y() - bounds.height() / 2.0,
+            LEAVE_MS,
+        );
+        if let Some(window) = self.root_box.root() {
+            window.add_css_class("leaving");
+        }
+        std::time::Duration::from_millis(LEAVE_MS)
     }
 
     fn handle_submit(&mut self) {
@@ -527,6 +478,7 @@ impl App {
                     return;
                 }
                 self.username = username;
+                self.show_avatar();
                 self.entry.set_text("");
                 self.entry.set_sensitive(false);
                 self.stage = Stage::Working;
@@ -616,9 +568,8 @@ impl App {
         }
         self.pam_status_held = false;
         self.entry.set_visibility(visible);
+        let message = message.trim().trim_end_matches(':');
         self.entry.set_placeholder_text(Some(message));
-        self.entry
-            .set_primary_icon_name(Some("dialog-password-symbolic"));
         self.entry.set_sensitive(true);
         self.entry.grab_focus();
         self.stage = Stage::Prompt { secret: !visible };
@@ -634,7 +585,7 @@ impl App {
             }
         };
         self.status_lbl.remove_css_class("error");
-        self.status_lbl.set_label("Starting session…");
+        self.status_lbl.set_label("");
         self.password_submitted = false;
         self.entry.set_text("");
         self.entry.set_sensitive(false);
@@ -658,6 +609,7 @@ impl App {
         }
         self.user_idx = idx;
         self.username = self.users[idx].name.clone();
+        self.show_avatar();
         self.status_lbl.set_label("");
         self.status_lbl.remove_css_class("error");
         self.pam_status_held = false;
@@ -705,6 +657,8 @@ impl App {
         }
         self.attempt.invalidate();
         self.reset_auth();
+        // The next prompt comes at once, and must not take this away.
+        self.pam_status_held = !description.is_empty();
     }
 
     /// Return to the start of the auth flow after an error or an Escape.
@@ -729,11 +683,10 @@ impl App {
 
         if self.typed_mode() {
             self.entry.set_placeholder_text(Some("Username"));
-            self.entry
-                .set_primary_icon_name(Some("avatar-default-symbolic"));
             self.entry.set_sensitive(!self.sessions.is_empty());
             self.stage = Stage::Username;
             self.username.clear();
+            self.show_avatar();
             if !self.sessions.is_empty() {
                 self.entry.grab_focus();
             }
@@ -743,8 +696,6 @@ impl App {
             // arrives (see `show_auth_entry`).
             self.entry.set_visibility(false);
             self.entry.set_placeholder_text(Some("Password"));
-            self.entry
-                .set_primary_icon_name(Some("dialog-password-symbolic"));
             self.entry.set_sensitive(false);
             self.stage = Stage::Working;
             if channel_ok && !self.sessions.is_empty() {
@@ -760,77 +711,19 @@ fn prompt_answer(text: String, secret: bool) -> Option<String> {
     (!secret || !text.is_empty()).then_some(text)
 }
 
-/// Paints the configured wallpaper full-screen behind the login card. The
-/// image is loaded once as a `gdk_pixbuf::Pixbuf` and drawn by a
-/// `GtkDrawingArea` draw callback, so the pan costs no layout passes; the
-/// drawing area fills the window and the draw callback applies the cover
-/// scale + Ken Burns offset itself. A missing/unreadable file or a non-image
-/// background leaves the card on the palette background color.
-fn setup_wallpaper(
-    window: &gtk4::ApplicationWindow,
-    bg_area: &gtk4::DrawingArea,
-    path: Option<&str>,
-    ken_burns: bool,
-) {
-    let Some(path) = path else { return };
-    let pixbuf = match gtk4::gdk_pixbuf::Pixbuf::from_file(path) {
-        Ok(pixbuf) => pixbuf,
-        Err(err) => {
-            tracing::warn!(%err, "failed to load wallpaper");
-            return;
-        }
-    };
-    let (iw, ih) = (pixbuf.width() as f32, pixbuf.height() as f32);
-    if iw <= 0.0 || ih <= 0.0 {
-        return;
-    }
+/// The letter in the avatar.
+fn initial(name: &str) -> String {
+    let first = name.trim().chars().next();
+    first.map_or_else(|| "?".into(), |c| c.to_uppercase().to_string())
+}
 
-    // Shared pan phase: the tick callback advances it, the draw callback
-    // reads it. Using a draw callback (rather than a moving widget) means
-    // the wallpaper never feeds the window's minimum size.
-    let phase = std::rc::Rc::new(std::cell::Cell::new(0.0f64));
-
-    let draw_pixbuf = pixbuf.clone();
-    let draw_phase = phase.clone();
-    bg_area.set_draw_func(move |_area, cr, w, h| {
-        let (w, h) = (w as f32, h as f32);
-        if w <= 0.0 || h <= 0.0 {
-            return;
-        }
-        // Cover scale, then the Ken Burns oversize (leaves room to pan).
-        let cover = (w / iw).max(h / ih);
-        let scale = if ken_burns {
-            cover * KENBURNS_ZOOM
-        } else {
-            cover
-        };
-        let dw = iw * scale;
-        let dh = ih * scale;
-        // Pan within the oversize margin (0..dw-w, 0..dh-h).
-        let phase = draw_phase.get();
-        let max_x = (dw - w).max(0.0);
-        let max_y = (dh - h).max(0.0);
-        let x = max_x * (0.5 + 0.5 * phase.sin() as f32);
-        let y = max_y * (0.5 + 0.5 * (phase * 0.7).cos() as f32);
-
-        cr.translate(-x as f64, -y as f64);
-        cr.scale(scale as f64, scale as f64);
-        cr.set_source_pixbuf(&draw_pixbuf, 0.0, 0.0);
-        let _ = cr.paint();
-    });
-
-    if !ken_burns {
-        return;
-    }
-
-    let area = bg_area.clone();
-    let start = std::time::Instant::now();
-    window.add_tick_callback(move |_w, _frame_clock| {
-        let elapsed = start.elapsed().as_secs_f64();
-        phase.set(elapsed * std::f64::consts::TAU / 90.0);
-        area.queue_draw();
-        gtk4::glib::ControlFlow::Continue
-    });
+fn picker(names: &[&str], what: &str) -> gtk4::DropDown {
+    let dropdown = gtk4::DropDown::from_strings(names);
+    dropdown.add_css_class("login-picker");
+    dropdown.set_halign(gtk4::Align::Center);
+    dropdown.set_tooltip_text(Some(what));
+    dropdown.update_property(&[gtk4::accessible::Property::Label(what)]);
+    dropdown
 }
 
 /// Owns the single stateful connection to `$GREETD_SOCK` and translates the
@@ -877,6 +770,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_avatar_has_one_letter() {
+        assert_eq!(initial("breadway"), "B");
+        assert_eq!(initial(" élodie b"), "É");
+        assert_eq!(initial(""), "?");
+    }
 
     #[test]
     fn empty_password_is_ignored_but_empty_visible_answer_is_valid() {
