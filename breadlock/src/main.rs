@@ -157,6 +157,10 @@ fn run_lock() {
     });
     let username_missing = username.is_empty();
 
+    let users = breadlock_ui::users::list();
+    let user = users.into_iter().find(|u| u.name == username);
+    let display_name = user.map_or_else(|| username.clone(), |u| u.display);
+
     let config = config::load();
     let palette = breadlock_ui::theme::load_palette();
     let background = Background::load(&config.appearance.background, &palette);
@@ -165,7 +169,7 @@ fn run_lock() {
     // GPU background rendering (EGL/GLES2). Any failure is non-fatal: the
     // software renderer takes over. `run_lock` is only ever entered in Lock
     // mode (the listen subscriber never renders), so no mode check here.
-    let gpu = gpu::GpuRenderer::new(&conn, &config.appearance.background, &palette);
+    let gpu = gpu::GpuRenderer::new(&conn, &background, &palette);
     if gpu.is_some() {
         tracing::info!("GPU background rendering enabled (EGL/GLES2)");
     } else {
@@ -187,7 +191,7 @@ fn run_lock() {
             }
             match result {
                 Ok(()) => {
-                    // Keep the lock surfaces up and fade the overlay out.
+                    // Keep the lock surfaces up while the clock leaves.
                     // Compositor unlock() runs only after UNLOCK_MS; dying
                     // mid-fade is fail-secure (session stays locked).
                     tracing::info!("authenticated, fading out");
@@ -215,6 +219,7 @@ fn run_lock() {
                         auth::AuthError::Authenticate => {
                             tracing::warn!(%err, "authentication failed");
                             state.failed_attempts = state.failed_attempts.saturating_add(1);
+                            state.password_display_len = 0;
                             state.enter_fail(AuthState::Failed);
                         }
                         auth::AuthError::AccountInvalid => {
@@ -281,6 +286,8 @@ fn run_lock() {
         background,
         gpu,
         text_renderer: breadlock_ui::painter::TextRenderer::new(),
+        initial: breadlock_ui::users::initial(&display_name),
+        clock_travels: std::env::var("XDG_CURRENT_DESKTOP").as_deref() != Ok("Knead"),
         username,
         // Pre-reserve capacity so ordinary typing doesn't reallocate: a
         // reallocation leaves the old (unzeroized) backing buffer, with the
@@ -301,11 +308,6 @@ fn run_lock() {
         clock_from: None,
         status_anim_started: None,
         last_auth_state: AuthState::Idle,
-        breathe_started: None,
-        breathe_next_at: Some(
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(render::BREATHE_INITIAL_DELAY_MS),
-        ),
         anim_timer_armed: false,
         caps_lock: false,
         layout_index: 0,
@@ -348,14 +350,13 @@ fn run_lock() {
         .insert(loop_handle.clone())
         .expect("failed to register the Wayland source on the event loop");
 
-    // Redraw every surface once a second so the clock stays live even with
-    // no keyboard input.
+    // Keeps the clock live even with no keyboard input.
     loop_handle
         .insert_source(
             Timer::from_duration(Duration::from_secs(1)),
             move |_, _, state| {
                 breadbug::tick();
-                state.redraw_all(&qh);
+                state.tick(&qh);
                 TimeoutAction::ToDuration(Duration::from_secs(1))
             },
         )

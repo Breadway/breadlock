@@ -30,8 +30,8 @@ mod background;
 #[path = "../render.rs"]
 mod render;
 
-const W: u32 = 960;
-const H: u32 = 540;
+const W: u32 = 1920;
+const H: u32 = 1200;
 const FONT: &str = "Varela Round";
 
 struct Scene {
@@ -44,7 +44,6 @@ struct Scene {
     /// `submit()` zeros the secret (and `password_len` follows `password.len()`),
     /// so checking frames show an empty pill under "Checking…".
     password: &'static str,
-    failed: bool,
     failed_t: f32,
     dot_pop_t: f32,
     keystroke_age: Option<f32>,
@@ -57,7 +56,7 @@ struct Scene {
     info: &'static str,
     appear_t: f32,
     unlock_t: f32,
-    breathe_t: f32,
+    checking_s: Option<f32>,
     status_t: f32,
     caps_lock: bool,
     layout_index: u32,
@@ -70,11 +69,10 @@ impl Default for Scene {
         Self {
             name: "",
             clock: "12:34",
-            date: "Friday · Aug 21",
+            date: "Friday 21 August",
             clock_old: None,
             password_len: 0,
             password: "",
-            failed: false,
             failed_t: 0.0,
             dot_pop_t: 1.0,
             keystroke_age: None,
@@ -83,7 +81,7 @@ impl Default for Scene {
             info: "",
             appear_t: 1.0,
             unlock_t: 0.0,
-            breathe_t: 0.0,
+            checking_s: None,
             status_t: 1.0,
             caps_lock: false,
             layout_index: 0,
@@ -131,24 +129,26 @@ fn bench(args: &[String]) {
     let warm = FrameInputs {
         width: size.0,
         height: size.1,
+        scale: 1.0,
         background: &background,
         palette: &palette,
         font_family: FONT,
         clock_text: "12:34",
-        date_text: "Friday · Aug 21",
+        date_text: "Friday 21 August",
         clock_old: None,
+        clock_travels: true,
+        initial: "B",
         password_len: 6,
         password: "hunter2",
         reveal: false,
         caps_lock: false,
         layout_index: 0,
         idle_dim: 0.0,
-        failed: false,
         failed_t: 0.0,
         dot_pop_t: 1.0,
         keystroke_age: None,
         t_secs: 0.0,
-        breathe_t: 0.0,
+        checking_s: None,
         status_t: 1.0,
         status_text: None,
         info_text: "",
@@ -182,25 +182,27 @@ fn bench(args: &[String]) {
         let inputs = FrameInputs {
             width: size.0,
             height: size.1,
+            scale: 1.0,
             background: &background,
             palette: &palette,
             font_family: FONT,
             clock_text: "12:34",
-            date_text: "Friday · Aug 21",
+            date_text: "Friday 21 August",
             clock_old: None,
+            clock_travels: true,
+            initial: "B",
             password_len: 6,
             password: "hunter2",
             reveal: false,
             caps_lock: false,
             layout_index: 0,
             idle_dim: 0.0,
-            failed: false,
             failed_t: 0.0,
             dot_pop_t: 1.0,
             keystroke_age: None,
             // Walk t_secs through a Ken Burns cycle so every frame differs.
             t_secs: (i as f32 / frames as f32) * 90.0,
-            breathe_t: (i % 10) as f32 / 10.0,
+            checking_s: None,
             status_t: 1.0,
             status_text: None,
             info_text: "",
@@ -237,137 +239,80 @@ fn main() {
     std::fs::create_dir_all(&out_dir).expect("failed to create preview output dir");
 
     let palette = theme::load_palette();
-    let background =
-        background::Background::load(&breadlock_ui::config::Background::default(), &palette);
+    // The BOS wallpaper if it is there, as without a config file.
+    let mut look = breadlock_ui::config::Appearance::default();
+    look.or_wallpaper(std::path::Path::new(""));
+    let background = background::Background::load(&look.background, &palette);
 
+    let wrong = "That password didn't work. Try again.";
+    let scene = |name| Scene {
+        name,
+        ..Scene::default()
+    };
     let scenes = [
-        // ---- Staggered entrance: clock leads, pill pops in last (overshoot).
+        // ---- The clock comes out of the bar, and the rest rises after it.
         Scene {
-            name: "01-appear-start",
-            appear_t: 0.0,
-            ..Scene::default()
+            appear_t: 0.1,
+            ..scene("01-appear-start")
         },
         Scene {
-            name: "02-appear-clock",
-            password_len: 4,
-            appear_t: 0.25,
-            ..Scene::default()
+            appear_t: 0.3,
+            ..scene("02-appear-clock")
         },
         Scene {
-            name: "03-appear-pill",
-            password_len: 4,
-            appear_t: 0.55,
-            ..Scene::default()
+            appear_t: 0.5,
+            ..scene("03-appear-rest")
         },
-        // ---- Rest pose: empty pill showing the "Enter password" hint.
+        scene("04-rest-pose"),
         Scene {
-            name: "04-rest-pose",
-            t_secs: 0.5,
-            ..Scene::default()
-        },
-        // ---- Idle breath: glow peak on the pill (accent ring + deeper shadow).
-        Scene {
-            name: "05-breathe-peak",
-            breathe_t: 1.0,
-            ..Scene::default()
-        },
-        // ---- Typing: newest dot mid-pop, caret solid.
-        Scene {
-            name: "06-typing-pop",
             password_len: 6,
             dot_pop_t: 0.4,
             keystroke_age: Some(0.2),
-            ..Scene::default()
+            ..scene("05-typing")
         },
-        // ---- Idle blink: two dots, caret lit (phase 0.36 → visible half-cycle).
         Scene {
-            name: "07-idle-blink",
-            password_len: 2,
-            ..Scene::default()
-        },
-        // ---- Checking: status mid slide-in. Live submit() zeros the secret
-        // so password_len is 0: don't fake a filled pill here.
-        Scene {
-            name: "08-checking",
-            status: Some("Checking…"),
-            status_t: 0.5,
-            password_len: 0,
-            password: "",
-            ..Scene::default()
-        },
-        // ---- Wrong password: mid-shake, red pill, red status (settled).
-        Scene {
-            name: "09-failed-shake",
             password_len: 6,
-            failed: true,
-            failed_t: 0.35,
-            status: Some("Wrong password"),
-            ..Scene::default()
+            checking_s: Some(0.55),
+            ..scene("06-checking")
         },
-        // ---- Success: green flash ring, dots cascading accent → white.
         Scene {
-            name: "10-success-flash",
+            failed_t: 0.2,
+            status: Some(wrong),
+            ..scene("07-wrong")
+        },
+        Scene {
             password_len: 6,
-            unlock_t: 0.12,
-            ..Scene::default()
+            unlock_t: 0.15,
+            ..scene("08-unlock-start")
         },
-        // ---- Unlock fade-out: chrome faded, parallax drift (clock furthest).
         Scene {
-            name: "11-unlock-fade",
-            password_len: 6,
-            unlock_t: 0.8,
-            ..Scene::default()
+            unlock_t: 0.5,
+            ..scene("09-unlock-later")
         },
-        // ---- Minute rollover: old clock fading out above, new fading in below.
         Scene {
-            name: "12-clock-crossfade",
             clock: "12:35",
             clock_old: Some(("12:34", 0.5)),
-            password_len: 4,
-            ..Scene::default()
+            ..scene("10-new-minute")
         },
-        // ---- Caps Lock on: chip above the pill.
         Scene {
-            name: "13-caps-lock",
             password_len: 4,
             caps_lock: true,
-            ..Scene::default()
-        },
-        // ---- Non-default layout: layout chip instead of caps.
-        Scene {
-            name: "14-layout-2",
-            password_len: 4,
             layout_index: 1,
-            ..Scene::default()
+            ..scene("11-caps-lock")
         },
-        // ---- Hold-to-reveal: plain password characters instead of dots.
         Scene {
-            name: "15-reveal",
             password_len: 7,
             password: "hunter2",
             reveal: true,
-            ..Scene::default()
+            ..scene("12-reveal")
         },
-        // ---- Idle auto-dim: deepened veil (rest pose + full idle dim).
         Scene {
-            name: "16-idle-dim",
             idle_dim: 1.0,
-            ..Scene::default()
+            ..scene("13-idle-dim")
         },
-        // ---- Repeat failure: attempt counter in the status line.
         Scene {
-            name: "17-failed-3x",
-            password_len: 6,
-            failed: true,
-            failed_t: 0.8,
-            status: Some("Wrong password: 3 failed attempts"),
-            ..Scene::default()
-        },
-        // ---- D-Bus status: now-playing + battery under the clock.
-        Scene {
-            name: "18-status-info",
             info: "The War on Drugs, Red Eyes  ·  87% · charging",
-            ..Scene::default()
+            ..scene("14-status-info")
         },
     ];
 
@@ -377,24 +322,26 @@ fn main() {
         let inputs = FrameInputs {
             width: W,
             height: H,
+            scale: 1.0,
             background: &background,
             palette: &palette,
             font_family: FONT,
             clock_text: scene.clock,
             date_text: scene.date,
             clock_old: scene.clock_old,
+            clock_travels: true,
+            initial: "B",
             password_len: scene.password_len,
             password: scene.password,
             reveal: scene.reveal,
             caps_lock: scene.caps_lock,
             layout_index: scene.layout_index,
             idle_dim: scene.idle_dim,
-            failed: scene.failed,
             failed_t: scene.failed_t,
             dot_pop_t: scene.dot_pop_t,
             keystroke_age: scene.keystroke_age,
             t_secs: scene.t_secs,
-            breathe_t: scene.breathe_t,
+            checking_s: scene.checking_s,
             status_t: scene.status_t,
             status_text: scene.status,
             info_text: scene.info,

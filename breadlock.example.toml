@@ -3,12 +3,13 @@
 # A malformed file also falls back to defaults (the locker/greeter warn
 # rather than treating it as missing).
 
+# Without a [background] table it is the BOS wallpaper with blur, if that is
+# installed. With one, these are the defaults.
 [background]
 # "color" (bread-theme palette background) or "image" (a PNG, cover-fit)
 mode = "color"
 path = ""
-# v2 feature: accepted but currently just logs a warning and shows the
-# background unblurred (needs a wlr-screencopy capture, not implemented yet).
+# Show the image out of focus. It is blurred once, when the screen locks.
 blur = false
 # Slow Ken Burns pan on image backgrounds (gentle drift + zoom). Opt-in.
 # Cheap on the GPU wallpaper path; the software fallback still redraws
@@ -19,31 +20,31 @@ ken_burns = false
 # strftime format
 format = "%H:%M"
 # strftime format for the date line under the clock; empty string hides it
-# (e.g. %A · %b %d → "Friday · Aug 21")
-date_format = "%A · %b %d"
+# (e.g. %A %-d %B → "Friday 21 August")
+date_format = "%A %-d %B"
 
 [font]
 family = "Varela Round"
 
 [input]
-# How long the red "wrong password" UI shows, in milliseconds. Typing is
-# still accepted during this window (it clears the failed state).
-fail_timeout_ms = 800
+# How long it says that a password was wrong, in milliseconds. Typing is
+# still accepted, and clears it.
+fail_timeout_ms = 4000
 # Hold Tab to reveal the typed password as plain characters (instead of
 # dots) while held. Tab can never be part of a password, so it's always
 # safe as a reveal gesture. Default off.
 reveal_hold = false
 
 [animation]
-# Subtle glow pulse on the password pill every few seconds while idle.
+# The avatar breathes while a password is checked. If false, it says so in words.
 breathe = true
-# Deepen the dim veil after this many seconds of no keystrokes (0 = off).
+# Darken the screen after this many seconds of no keystrokes (0 = off).
 # A gentle extra darkening for OLED/burn-in or late-night comfort.
 idle_dim_after_secs = 0
 
 [status]
 # Now-playing (MPRIS) and battery (upower) shown as a small line under the
-# clock. Each flag controls both display and whether that D-Bus source is
+# password. Each flag controls both display and whether that D-Bus source is
 # polled (background thread, every few seconds). Both default on; they
 # degrade silently (no line) when the service or bus is unavailable.
 now_playing = true

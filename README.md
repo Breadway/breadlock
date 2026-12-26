@@ -39,8 +39,9 @@ breadlock/
 ### breadlock
 
 - **Protocol**: `ext-session-lock-v1` via [`smithay-client-toolkit`](https://docs.rs/smithay-client-toolkit): GTK has no session-lock support, so this is a raw Wayland client, not a layer-shell surface like breadbar.
-- **Rendering**: hybrid: wallpaper via EGL/GLES2 (`wl_egl_window` wrapping the lock surface); chrome (password pill, clock, status line) is still software (`tiny-skia` + `cosmic-text`, "Varela Round" by family name) and blitted over the GPU frame. If EGL init fails, the locker falls back to a fully-software `wl_shm` path.
-- **Background**: a solid palette color or a PNG (cover-fit). Ken Burns (`background.ken_burns`) is opt-in: a slow pan+zoom on image backgrounds, cheap on the GPU path, a continuous software redraw if EGL is unavailable. `background.blur` is **not implemented**: the key is accepted and logs a warning; the surface is drawn unblurred. Live blur-of-desktop (hyprlock-style) would need a `wlr-screencopy` capture.
+- **Rendering**: hybrid: wallpaper via EGL/GLES2 (`wl_egl_window` wrapping the lock surface); chrome (clock, avatar, password field, status line) is still software (`tiny-skia` + `cosmic-text`, "Varela Round" by family name) and blitted over the GPU frame. If EGL init fails, the locker falls back to a fully-software `wl_shm` path.
+- **Look**: the lock screen of the BOS desktop mockup, which `breadgreet` shares. The clock moves out of the bar and back. In Knead (`XDG_CURRENT_DESKTOP=Knead`) the compositor does that itself, so breadlock leaves it out.
+- **Background**: a solid palette color or a PNG (cover-fit). Ken Burns (`background.ken_burns`) is opt-in: a slow pan+zoom on image backgrounds, cheap on the GPU path, a continuous software redraw if EGL is unavailable. `background.blur` puts the image out of focus, once, when it is loaded. Without a `[background]` table it is the BOS wallpaper with blur. Blurring the desktop itself (hyprlock-style) would need a `wlr-screencopy` capture.
 - **Auth**: [`pam-client2`](https://crates.io/crates/pam-client2) against the `breadlock` PAM service (`packaging/pam.d/breadlock`, installed to `/etc/pam.d/breadlock` by the package). Runs on its own OS thread (libpam's conversation callback is blocking FFI) and reports back through a `calloop::channel` registered on the render loop.
 
 ### breadgreet

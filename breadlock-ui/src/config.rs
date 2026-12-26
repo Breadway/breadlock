@@ -23,8 +23,7 @@ pub enum BackgroundMode {
 pub struct Background {
     pub mode: BackgroundMode,
     pub path: String,
-    /// v2 feature flag: no-op (with a warning) in v1, which only supports a
-    /// static color or image background.
+    /// Show the image out of focus. It is blurred once, at the start.
     pub blur: bool,
     /// Slow Ken Burns pan on image backgrounds (a gentle drift + zoom instead
     /// of a static image). CPU cost: the background redraws continuously at a
@@ -48,7 +47,7 @@ impl Default for Background {
 pub struct Clock {
     pub format: String,
     /// strftime format for the date line under the clock. Empty string hides
-    /// the date. `%A` = full weekday, `%b` = abbreviated month, `%d` = day.
+    /// the date. `%A` = full weekday, `%B` = month, `%-d` = day.
     pub date_format: String,
 }
 
@@ -56,7 +55,7 @@ impl Default for Clock {
     fn default() -> Self {
         Self {
             format: "%H:%M".to_string(),
-            date_format: "%A · %b %d".to_string(),
+            date_format: "%A %-d %B".to_string(),
         }
     }
 }
@@ -76,6 +75,26 @@ impl Default for Font {
                 .unwrap_or("Varela Round")
                 .trim()
                 .to_string(),
+        }
+    }
+}
+
+/// Shipped by BOS.
+const WALLPAPER: &str = "/usr/share/backgrounds/bos/bread-background.png";
+
+impl Appearance {
+    /// If the file at `path` does not choose a background, it is the BOS
+    /// wallpaper, out of focus.
+    pub fn or_wallpaper(&mut self, path: &Path) {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let table: toml::Table = text.parse().unwrap_or_default();
+        if !table.contains_key("background") && Path::new(WALLPAPER).exists() {
+            self.background = Background {
+                mode: BackgroundMode::Image,
+                path: WALLPAPER.into(),
+                blur: true,
+                ken_burns: false,
+            };
         }
     }
 }
@@ -112,7 +131,7 @@ mod tests {
             "Ken Burns must be opt-in (CPU cost)"
         );
         assert_eq!(a.clock.format, "%H:%M");
-        assert_eq!(a.clock.date_format, "%A · %b %d");
+        assert_eq!(a.clock.date_format, "%A %-d %B");
         assert_eq!(a.font.family, "Varela Round");
     }
 

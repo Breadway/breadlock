@@ -81,10 +81,8 @@ path still does **not** call compositor `unlock()` (fail-secure).
 
 ## Not implemented
 
-`background.blur` in `breadlock.toml` remains a documented locker
-no-op (accepted, warned, surface drawn unblurred). That is appearance
-config, not a bus command; do not invent `bread.command.lock.blur`
-for it.
+There is no `bread.command.lock.blur`: `background.blur` in
+`breadlock.toml` is appearance config, not a bus command.
 
 ## Fail-safe behavior
 

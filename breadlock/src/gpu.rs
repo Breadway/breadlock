@@ -5,8 +5,7 @@
 //! The lock surface's `wl_surface` is wrapped in a `wl_egl_window`; each
 //! frame the wallpaper is drawn as a full-screen textured quad whose shader
 //! applies the pan transform (GPU bilinear filtering makes sub-pixel motion
-//! free (the ~19 ms/frame software bilinear is gone) and the vertical dim
-//! veil. The chrome (clock/date/pill/status) is still composed by
+//! free (the ~19 ms/frame software bilinear is gone) and the veil. The chrome (clock/date/pill/status) is still composed by
 //! `render::compose_chrome` into a transparent pixmap and blitted to a
 //! texture each frame (only the bounding rect of what was drawn).
 //!
@@ -16,8 +15,8 @@
 //! native window and EGL surface on drop (output unplug); `render_frame`
 //! returns `false` on make_current/swap failure so the caller can fall back.
 
+use crate::background::Background;
 use crate::render::{self, FrameInputs};
-use breadlock_ui::config::{Background as BackgroundConfig, BackgroundMode};
 use breadlock_ui::painter::TextRenderer;
 use breadlock_ui::theme::Palette;
 use glow::HasContext;
@@ -60,25 +59,18 @@ void main() {
 }";
 
 // Background: sample the wallpaper (or a 1x1 white texture for solid color),
-// apply the vertical dim veil. v_uv has v = 0 at the top of the image.
+// under a veil of the palette's background colour. The same sums as
+// `render::veil`.
 const BG_FRAG_SRC: &str = "\
 precision mediump float;
 varying vec2 v_uv;
 uniform sampler2D u_tex;
 uniform vec4 u_color;
-uniform float u_dim_top;
-uniform float u_dim_bottom;
-uniform float u_veil_alpha;
-uniform float u_screen_h;
+uniform vec4 u_veil;
+uniform float u_light;
 void main() {
     vec4 c = texture2D(u_tex, v_uv) * u_color;
-    // Same gradient as the software dim_rows: top = u_dim_top, bottom =
-    // u_dim_bottom, interpolated by screen-space y. gl_FragCoord has y=0 at
-    // the BOTTOM of the framebuffer, so `row = 1.0 - y/h` is 1 at the bottom
-    // and 0 at the top; mixing with `row` yields top = u_dim_top.
-    float row = 1.0 - gl_FragCoord.y / u_screen_h;   // 1 at bottom, 0 at top
-    float dim = mix(u_dim_top, u_dim_bottom, row) * u_veil_alpha;
-    gl_FragColor = vec4(c.rgb * (1.0 - dim), 1.0);
+    gl_FragColor = vec4(mix(c.rgb, u_veil.rgb, u_veil.a) * u_light, 1.0);
 }";
 
 // Chrome: premultiplied alpha texture, blended with GL_ONE / ONE_MINUS_SRC_ALPHA.
@@ -221,17 +213,15 @@ pub struct GpuRenderer {
     u_uv_offset: [Option<glow::UniformLocation>; 2],
     u_tex: [Option<glow::UniformLocation>; 2],
     u_color: Option<glow::UniformLocation>,
-    u_dim_top: Option<glow::UniformLocation>,
-    u_dim_bottom: Option<glow::UniformLocation>,
-    u_veil_alpha: Option<glow::UniformLocation>,
-    u_screen_h: Option<glow::UniformLocation>,
+    u_veil: Option<glow::UniformLocation>,
+    u_light: Option<glow::UniformLocation>,
 }
 
 impl GpuRenderer {
     /// Initializes EGL/GLES2 against the session's Wayland display and loads
     /// the wallpaper into a texture. Returns `None` (after logging) on any
     /// failure; the caller keeps the software path.
-    pub fn new(conn: &Connection, bg_cfg: &BackgroundConfig, palette: &Palette) -> Option<Self> {
+    pub fn new(conn: &Connection, background: &Background, palette: &Palette) -> Option<Self> {
         // SAFETY: khronos-egl's dynamic instance loads libEGL.so.1; the
         // returned handles are only used while the library stays loaded.
         let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }.ok()?;
@@ -305,64 +295,52 @@ impl GpuRenderer {
         }
 
         // Wallpaper texture (original resolution; the GPU downscales + mipmaps).
-        let wallpaper = match &bg_cfg.mode {
-            BackgroundMode::Color => None,
-            BackgroundMode::Image if bg_cfg.path.is_empty() => {
-                tracing::warn!(
-                    "background.mode = \"image\" but background.path is empty, using solid color"
-                );
-                None
+        let wallpaper = match background.image() {
+            None => None,
+            Some((pix, ken_burns)) => {
+                let (w, h) = (pix.width(), pix.height());
+                let tex = unsafe { gl.create_texture() }.ok()?;
+                unsafe {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA as i32,
+                        w as i32,
+                        h as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(pix.data())),
+                    );
+                    gl.generate_mipmap(glow::TEXTURE_2D);
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::LINEAR_MIPMAP_LINEAR as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MAG_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_S,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_T,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                }
+                Some(Wallpaper {
+                    tex,
+                    size: (w, h),
+                    ken_burns,
+                })
             }
-            BackgroundMode::Image => match Pixmap::load_png(&bg_cfg.path) {
-                Ok(pix) => {
-                    let (w, h) = (pix.width(), pix.height());
-                    let tex = unsafe { gl.create_texture() }.ok()?;
-                    unsafe {
-                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                        gl.tex_image_2d(
-                            glow::TEXTURE_2D,
-                            0,
-                            glow::RGBA as i32,
-                            w as i32,
-                            h as i32,
-                            0,
-                            glow::RGBA,
-                            glow::UNSIGNED_BYTE,
-                            glow::PixelUnpackData::Slice(Some(pix.data())),
-                        );
-                        gl.generate_mipmap(glow::TEXTURE_2D);
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_MIN_FILTER,
-                            glow::LINEAR_MIPMAP_LINEAR as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_MAG_FILTER,
-                            glow::LINEAR as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_WRAP_S,
-                            glow::CLAMP_TO_EDGE as i32,
-                        );
-                        gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_WRAP_T,
-                            glow::CLAMP_TO_EDGE as i32,
-                        );
-                    }
-                    Some(Wallpaper {
-                        tex,
-                        size: (w, h),
-                        ken_burns: bg_cfg.ken_burns,
-                    })
-                }
-                Err(err) => {
-                    tracing::warn!(path = %bg_cfg.path, %err, "GPU: failed to load background image, using solid color");
-                    None
-                }
-            },
         };
 
         // 1x1 white texture for the solid-color shader path.
@@ -397,17 +375,7 @@ impl GpuRenderer {
 
         // Resolve all uniform locations up front, then drop the closure so
         // `gl` can move into the renderer.
-        let (
-            u_screen,
-            u_uv_scale,
-            u_uv_offset,
-            u_tex,
-            u_color,
-            u_dim_top,
-            u_dim_bottom,
-            u_veil_alpha,
-            u_screen_h,
-        ) = {
+        let (u_screen, u_uv_scale, u_uv_offset, u_tex, u_color, u_veil, u_light) = {
             let loc = |p: glow::Program, n: &str| unsafe { gl.get_uniform_location(p, n) };
             (
                 [loc(bg_program, "u_screen"), loc(chrome_program, "u_screen")],
@@ -421,10 +389,8 @@ impl GpuRenderer {
                 ],
                 [loc(bg_program, "u_tex"), loc(chrome_program, "u_tex")],
                 loc(bg_program, "u_color"),
-                loc(bg_program, "u_dim_top"),
-                loc(bg_program, "u_dim_bottom"),
-                loc(bg_program, "u_veil_alpha"),
-                loc(bg_program, "u_screen_h"),
+                loc(bg_program, "u_veil"),
+                loc(bg_program, "u_light"),
             )
         };
 
@@ -447,10 +413,8 @@ impl GpuRenderer {
             u_uv_offset,
             u_tex,
             u_color,
-            u_dim_top,
-            u_dim_bottom,
-            u_veil_alpha,
-            u_screen_h,
+            u_veil,
+            u_light,
         })
     }
 
@@ -552,7 +516,6 @@ impl GpuRenderer {
 
     fn draw_background(&mut self, w: u32, h: u32, inputs: &FrameInputs) {
         let gl = &self.gl;
-        let veil_alpha = render::veil_alpha(inputs.appear_t, inputs.unlock_t, inputs.idle_dim);
         unsafe {
             gl.use_program(Some(self.bg_program));
             gl.bind_vertex_array(Some(self.quad_vao));
@@ -612,17 +575,18 @@ impl GpuRenderer {
                     ),
                 }
             }
-            if let Some(loc) = self.u_dim_top.as_ref() {
-                gl.uniform_1_f32(Some(loc), render::DIM_ALPHA_TOP);
+            let (veil, light) = render::veil(inputs);
+            if let Some(loc) = self.u_veil.as_ref() {
+                gl.uniform_4_f32(
+                    Some(loc),
+                    veil.red(),
+                    veil.green(),
+                    veil.blue(),
+                    veil.alpha(),
+                );
             }
-            if let Some(loc) = self.u_dim_bottom.as_ref() {
-                gl.uniform_1_f32(Some(loc), render::DIM_ALPHA_BOTTOM);
-            }
-            if let Some(loc) = self.u_veil_alpha.as_ref() {
-                gl.uniform_1_f32(Some(loc), veil_alpha);
-            }
-            if let Some(loc) = self.u_screen_h.as_ref() {
-                gl.uniform_1_f32(Some(loc), h as f32);
+            if let Some(loc) = self.u_light.as_ref() {
+                gl.uniform_1_f32(Some(loc), light);
             }
             gl.active_texture(glow::TEXTURE0);
             match &self.wallpaper {
@@ -1041,51 +1005,12 @@ mod tests {
             "u_uv_offset",
             "u_tex",
             "u_color",
-            "u_dim_top",
-            "u_dim_bottom",
-            "u_veil_alpha",
-            "u_screen_h",
+            "u_veil",
+            "u_light",
         ] {
             assert!(
                 declared.iter().any(|d| d == name),
                 "uniform {name} missing from shader sources"
-            );
-        }
-    }
-
-    /// The GPU background shader's veil math, replicated in Rust: on GLES,
-    /// `gl_FragCoord.y` is 0 at the BOTTOM of the framebuffer, so
-    /// `row = 1.0 - y/h` is 1 at the bottom and 0 at the top, and
-    /// `dim = mix(u_dim_top, u_dim_bottom, row)` dims the TOP by u_dim_top.
-    /// This must match the software `dim_rows` (which indexes y=0 at the
-    /// top) exactly, or the GPU veil renders upside-down.
-    fn shader_dim_at(frag_y: f32, h: f32) -> f32 {
-        let row = 1.0 - frag_y / h; // 1 at bottom (frag_y=0), 0 at top
-        crate::render::DIM_ALPHA_TOP
-            + (crate::render::DIM_ALPHA_BOTTOM - crate::render::DIM_ALPHA_TOP) * row
-    }
-
-    #[test]
-    fn veil_gradient_matches_software_dim_rows() {
-        use crate::render::DIM_ALPHA_BOTTOM;
-        use crate::render::DIM_ALPHA_TOP;
-        let h = 720.0;
-        // Software dim_rows: alpha = lerp(TOP, BOTTOM, y/h) with y=0 at top,
-        // so the top of the screen gets the DEEPER dim (DIM_ALPHA_TOP).
-        const { assert!(DIM_ALPHA_TOP > DIM_ALPHA_BOTTOM) };
-        // Shader at the very top (gl_FragCoord.y = h): row = 0 -> dim = TOP.
-        assert!((shader_dim_at(h, h) - DIM_ALPHA_TOP).abs() < 1e-6);
-        // Shader at the very bottom (gl_FragCoord.y = 0): row = 1 -> dim = BOTTOM.
-        assert!((shader_dim_at(0.0, h) - DIM_ALPHA_BOTTOM).abs() < 1e-6);
-        // Match the software formula at many interior rows.
-        for y in 0..=720 {
-            let yf = y as f32;
-            let software = DIM_ALPHA_TOP + (DIM_ALPHA_BOTTOM - DIM_ALPHA_TOP) * (yf / h);
-            // Same physical row: pixmap row y (top-anchored) == frag y = h - y.
-            let shader = shader_dim_at(h - yf, h);
-            assert!(
-                (shader - software).abs() < 1e-5,
-                "veil mismatch at row {y}: shader {shader} vs software {software}"
             );
         }
     }

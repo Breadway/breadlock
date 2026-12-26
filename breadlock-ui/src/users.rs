@@ -1,4 +1,4 @@
-//! Enumerating the human users greetd could log in.
+//! The people who use this computer.
 //!
 //! On a typical single-user desktop this lets the greeter skip the "type your
 //! username" step entirely: one human account → go straight to the password
@@ -15,6 +15,12 @@ pub struct User {
     /// the picker shows.
     pub display: String,
     pub uid: u32,
+}
+
+/// The letter that stands for someone.
+pub fn initial(name: &str) -> String {
+    let first = name.trim().chars().next();
+    first.map_or_else(|| "?".into(), |c| c.to_uppercase().to_string())
 }
 
 /// Human users on this system, sorted by UID. Empty if `/etc/passwd` can't be
@@ -99,6 +105,13 @@ svc:x:850:850:some service:/var/lib/svc:/bin/bash
 noshell:x:1002:1002::/home/noshell:/usr/sbin/nologin
 falseshell:x:1003:1003::/home/f:/bin/false
 ";
+
+    #[test]
+    fn an_initial_is_one_capital() {
+        assert_eq!(initial("breadway"), "B");
+        assert_eq!(initial(" élodie b"), "É");
+        assert_eq!(initial(""), "?");
+    }
 
     #[test]
     fn keeps_only_human_login_accounts() {

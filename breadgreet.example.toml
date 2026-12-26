@@ -45,3 +45,6 @@ xsessions_dirs = ["/usr/share/xsessions"]
 # bos.desktop (Exec=bos-session); leaving this as "bos" is what the ISO
 # config expects so Hyprland's own hyprland.desktop is not picked first.
 default = "bos"
+# Sessions to leave out, by the same names. For desktops that are only there
+# because another package needs them, such as "gnome" or "plasma".
+hide = []

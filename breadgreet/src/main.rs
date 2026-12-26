@@ -2,7 +2,6 @@ mod config;
 mod greetd;
 mod sessions;
 mod theme;
-mod users;
 mod wallpaper;
 
 use greetd::{AuthPrompt, Outcome};
@@ -94,7 +93,7 @@ struct App {
     username: String,
     /// Enumerated login accounts. Empty ⇒ typed-username mode; one ⇒ straight
     /// to the password prompt; several ⇒ `user_idx` selects among them.
-    users: Vec<users::User>,
+    users: Vec<breadlock_ui::users::User>,
     user_idx: usize,
     sessions: Vec<sessions::Session>,
     selected: usize,
@@ -150,15 +149,9 @@ impl SimpleComponent for App {
             &config.sessions.wayland_dirs,
             &config.sessions.xsessions_dirs,
         );
-        // Same default rule as `discover()`: configured stem (compiled-in
-        // `bos`), else the first listed session.
-        let selected = sessions::discover(
-            &config.sessions.wayland_dirs,
-            &config.sessions.xsessions_dirs,
-            &config.sessions.default,
-        )
-        .and_then(|chosen| sessions.iter().position(|s| s.stem == chosen.stem))
-        .unwrap_or(0);
+        let default = &config.sessions.default;
+        let sessions = sessions::without(sessions, &config.sessions.hide, default);
+        let selected = sessions::default_index(&sessions, default);
 
         // Who's logging in. `[user] prompt` keeps the old type-it flow; a set
         // `[user] name` pins one account; otherwise enumerate `/etc/passwd`.
@@ -168,13 +161,13 @@ impl SimpleComponent for App {
             Vec::new()
         } else if !config.user.name.trim().is_empty() {
             let name = config.user.name.trim().to_string();
-            vec![users::User {
+            vec![breadlock_ui::users::User {
                 display: name.clone(),
                 name,
                 uid: 0,
             }]
         } else {
-            users::list()
+            breadlock_ui::users::list()
         };
         let auto_user = !users.is_empty();
 
@@ -236,25 +229,22 @@ impl SimpleComponent for App {
         // At the bottom, out of the way, and only if there is a choice.
         let session_widget = (sessions.len() > 1).then(|| {
             let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
-            let dropdown = picker(&names, "Session");
-            dropdown.set_selected(selected as u32);
-            dropdown.set_valign(gtk4::Align::End);
             let sender = sender.clone();
-            dropdown.connect_selected_notify(move |dd| {
-                sender.input(AppInput::SessionSelected(dd.selected()));
+            let picker = picker(&names, selected, "Session", &entry, move |idx| {
+                sender.input(AppInput::SessionSelected(idx));
             });
-            dropdown
+            picker.set_direction(gtk4::ArrowType::Up);
+            picker.set_valign(gtk4::Align::End);
+            picker
         });
 
         // With one account the avatar says enough.
         let user_widget = (users.len() > 1).then(|| {
             let names: Vec<&str> = users.iter().map(|u| u.display.as_str()).collect();
-            let dropdown = picker(&names, "User");
             let sender = sender.clone();
-            dropdown.connect_selected_notify(move |dd| {
-                sender.input(AppInput::UserSelected(dd.selected()));
-            });
-            dropdown
+            picker(&names, 0, "User", &entry, move |idx| {
+                sender.input(AppInput::UserSelected(idx));
+            })
         });
 
         let widgets = view_output!();
@@ -290,8 +280,12 @@ impl SimpleComponent for App {
             let tx = sender.input_sender().clone();
             let key = gtk4::EventControllerKey::new();
             key.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let window = root.clone();
             key.connect_key_pressed(move |_, keyval, _, _| {
-                if keyval == Key::Escape {
+                // In a menu it closes the menu.
+                let focus = gtk4::prelude::GtkWindowExt::focus(&window);
+                let menu = focus.and_then(|f| f.ancestor(gtk4::Popover::static_type()));
+                if keyval == Key::Escape && menu.is_none() {
                     let _ = tx.send(AppInput::Cancel);
                     Propagation::Stop
                 } else {
@@ -425,7 +419,7 @@ impl App {
     fn show_avatar(&self) {
         let user = self.users.get(self.user_idx);
         let name = user.map_or(self.username.as_str(), |u| u.display.as_str());
-        self.avatar.set_label(&initial(name));
+        self.avatar.set_label(&breadlock_ui::users::initial(name));
         self.avatar
             .set_tooltip_text((!name.is_empty()).then_some(name));
     }
@@ -711,19 +705,65 @@ fn prompt_answer(text: String, secret: bool) -> Option<String> {
     (!secret || !text.is_empty()).then_some(text)
 }
 
-/// The letter in the avatar.
-fn initial(name: &str) -> String {
-    let first = name.trim().chars().next();
-    first.map_or_else(|| "?".into(), |c| c.to_uppercase().to_string())
-}
+/// A button that says what is chosen, and opens a menu to choose another. The
+/// keyboard then goes back to `entry`.
+fn picker(
+    names: &[&str],
+    selected: usize,
+    what: &str,
+    entry: &gtk4::Entry,
+    choose: impl Fn(u32) + 'static,
+) -> gtk4::MenuButton {
+    let chosen = gtk4::Label::new(names.get(selected).copied());
+    let face = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    face.append(&chosen);
+    face.append(&gtk4::Image::from_icon_name("pan-down-symbolic"));
 
-fn picker(names: &[&str], what: &str) -> gtk4::DropDown {
-    let dropdown = gtk4::DropDown::from_strings(names);
-    dropdown.add_css_class("login-picker");
-    dropdown.set_halign(gtk4::Align::Center);
-    dropdown.set_tooltip_text(Some(what));
-    dropdown.update_property(&[gtk4::accessible::Property::Label(what)]);
-    dropdown
+    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    let menu = gtk4::Popover::new();
+    menu.add_css_class("login-menu");
+    menu.set_has_arrow(false);
+    menu.set_child(Some(&list));
+    let choose = std::rc::Rc::new(choose);
+    let ticks: std::rc::Rc<Vec<gtk4::Image>> = std::rc::Rc::new(
+        names
+            .iter()
+            .map(|_| gtk4::Image::from_icon_name("object-select-symbolic"))
+            .collect(),
+    );
+    for (idx, name) in names.iter().enumerate() {
+        let label = gtk4::Label::new(Some(name));
+        label.set_hexpand(true);
+        label.set_halign(gtk4::Align::Start);
+        ticks[idx].set_opacity(f64::from(u8::from(idx == selected)));
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+        row.append(&label);
+        row.append(&ticks[idx]);
+        let button = gtk4::Button::new();
+        button.set_child(Some(&row));
+        let (chosen, name) = (chosen.clone(), name.to_string());
+        let (menu, ticks) = (menu.clone(), ticks.clone());
+        let (choose, entry) = (choose.clone(), entry.clone());
+        button.connect_clicked(move |_| {
+            chosen.set_label(&name);
+            for (i, tick) in ticks.iter().enumerate() {
+                tick.set_opacity(f64::from(u8::from(i == idx)));
+            }
+            choose(idx as u32);
+            menu.popdown();
+            entry.grab_focus();
+        });
+        list.append(&button);
+    }
+
+    let picker = gtk4::MenuButton::new();
+    picker.add_css_class("login-picker");
+    picker.set_halign(gtk4::Align::Center);
+    picker.set_child(Some(&face));
+    picker.set_popover(Some(&menu));
+    picker.set_tooltip_text(Some(what));
+    picker.update_property(&[gtk4::accessible::Property::Label(what)]);
+    picker
 }
 
 /// Owns the single stateful connection to `$GREETD_SOCK` and translates the
@@ -770,13 +810,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_avatar_has_one_letter() {
-        assert_eq!(initial("breadway"), "B");
-        assert_eq!(initial(" élodie b"), "É");
-        assert_eq!(initial(""), "?");
-    }
 
     #[test]
     fn empty_password_is_ignored_but_empty_visible_answer_is_valid() {

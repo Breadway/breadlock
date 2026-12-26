@@ -68,24 +68,22 @@ fn collect_into(all: &mut Vec<Session>, dirs: &[String], kind: SessionKind) {
     }
 }
 
+/// Leaves out the sessions named in `hide`, by stem. The default one always
+/// stays, and so does everything if nothing else would be left.
+pub fn without(sessions: Vec<Session>, hide: &[String], default: &str) -> Vec<Session> {
+    let kept = |s: &&Session| s.stem == default || !hide.contains(&s.stem);
+    let left: Vec<Session> = sessions.iter().filter(kept).cloned().collect();
+    if left.is_empty() {
+        sessions
+    } else {
+        left
+    }
+}
+
 /// Index of the configured default stem, or `0` if it is absent. Callers
 /// with an empty list should not use this as a subscript.
 pub fn default_index(sessions: &[Session], default: &str) -> usize {
     sessions.iter().position(|s| s.stem == default).unwrap_or(0)
-}
-
-/// Scans `wayland_dirs` then `xsessions_dirs` (in that order) and returns
-/// the entry matching `default` (by `.desktop` file stem), falling back to
-/// the first entry found in either directory. `None` if nothing is
-/// installed: the greeter has no session to offer.
-pub fn discover(
-    wayland_dirs: &[String],
-    xsessions_dirs: &[String],
-    default: &str,
-) -> Option<Session> {
-    let all = list(wayland_dirs, xsessions_dirs);
-    let idx = default_index(&all, default);
-    all.into_iter().nth(idx)
 }
 
 /// Splits a `.desktop` `Exec=` line into an argv. Double-quoted arguments
@@ -261,13 +259,8 @@ mod tests {
     }
 
     #[test]
-    fn discover_returns_none_when_no_directories_exist() {
-        assert!(discover(
-            &["/nonexistent/a".to_string()],
-            &["/nonexistent/b".to_string()],
-            "hyprland"
-        )
-        .is_none());
+    fn missing_directories_have_no_sessions() {
+        assert!(list(&["/nonexistent/a".into()], &["/nonexistent/b".into()]).is_empty());
     }
 
     fn write_fixture(dir: &std::path::Path, stem: &str, name: &str, exec: &str) {
@@ -279,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn discover_prefers_configured_default_over_first_entry() {
+    fn the_list_has_the_configured_default_over_first_entry() {
         let dir = std::env::temp_dir().join(format!(
             "breadgreet-test-sessions-discover-{}",
             std::process::id()
@@ -289,7 +282,8 @@ mod tests {
         write_fixture(&dir, "hyprland", "Hyprland", "Hyprland");
 
         let dir_str = dir.to_str().unwrap().to_string();
-        let session = discover(&[dir_str], &[], "hyprland").unwrap();
+        let all = list(&[dir_str], &[]);
+        let session = &all[default_index(&all, "hyprland")];
         assert_eq!(session.stem, "hyprland");
         assert_eq!(session.name, "Hyprland");
         assert_eq!(session.exec, vec!["Hyprland"]);
@@ -330,6 +324,22 @@ mod tests {
 
         std::fs::remove_dir_all(&wayland).ok();
         std::fs::remove_dir_all(&x11).ok();
+    }
+
+    #[test]
+    fn hidden_sessions_go_but_never_all_of_them() {
+        let session = |stem: &str| Session {
+            stem: stem.into(),
+            name: stem.into(),
+            exec: vec![stem.into()],
+            kind: SessionKind::Wayland,
+        };
+        let all = vec![session("bos"), session("gnome"), session("sway")];
+        let hide = ["gnome".to_string(), "bos".to_string()];
+        let stems = |v: Vec<Session>| v.into_iter().map(|s| s.stem).collect::<Vec<_>>();
+        assert_eq!(stems(without(all, &hide, "bos")), ["bos", "sway"]);
+        let gnome = vec![session("gnome")];
+        assert_eq!(stems(without(gnome, &hide, "bos")), ["gnome"]);
     }
 
     #[test]

@@ -1,15 +1,12 @@
 //! The wallpaper behind the login: cover-fit, blurred once at the start, and
 //! with a slow pan if that is on.
 
+use breadlock_ui::blur;
 use gtk4::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 use gtk4::prelude::*;
 
 /// Extra zoom beyond plain cover-fit: matches breadlock's `KENBURNS_ZOOM`.
 const KENBURNS_ZOOM: f32 = 1.06;
-/// A blurred picture has no detail, so it is kept this small.
-const BLURRED_WIDTH: i32 = 240;
-/// Three passes of this are close to a blur of 26 px on a 1920 px screen.
-const BLUR_RADIUS: usize = 3;
 
 /// Paints `path` in `area`. A missing or unreadable file leaves the plain
 /// background colour.
@@ -78,22 +75,18 @@ pub fn show(
 }
 
 fn blurred(picture: &Pixbuf) -> Option<Pixbuf> {
-    let width = BLURRED_WIDTH.min(picture.width());
+    let width = (blur::WIDTH as i32).min(picture.width());
     let height = (picture.height() * width / picture.width().max(1)).max(1);
     let small = picture.scale_simple(width, height, InterpType::Bilinear)?;
     let channels = small.n_channels() as usize;
     let stride = small.rowstride() as usize;
     let (w, h) = (width as usize, height as usize);
     let bytes = small.read_pixel_bytes();
-    let mut pixels: Vec<u8> = (0..h)
+    let pixels: Vec<u8> = (0..h)
         .flat_map(|y| bytes[y * stride..][..w * channels].iter().copied())
         .collect();
-    for _ in 0..3 {
-        pixels = blur_rows(&pixels, w, h, channels);
-        pixels = blur_rows(&pixels, h, w, channels);
-    }
     Some(Pixbuf::from_mut_slice(
-        pixels,
+        blur::blur(pixels, w, h, channels),
         Colorspace::Rgb,
         small.has_alpha(),
         8,
@@ -101,42 +94,4 @@ fn blurred(picture: &Pixbuf) -> Option<Pixbuf> {
         height,
         (w * channels) as i32,
     ))
-}
-
-/// Averages along each row, and turns the picture on its side: doing it twice
-/// blurs both ways and turns it back.
-fn blur_rows(pixels: &[u8], w: usize, h: usize, channels: usize) -> Vec<u8> {
-    let mut out = vec![0; pixels.len()];
-    let count = 2 * BLUR_RADIUS + 1;
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..channels {
-                let at = |i: usize| {
-                    let x = (x + i).saturating_sub(BLUR_RADIUS).min(w - 1);
-                    usize::from(pixels[(y * w + x) * channels + c])
-                };
-                let sum: usize = (0..count).map(at).sum();
-                out[(x * h + y) * channels + c] = ((sum + count / 2) / count) as u8;
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blurring_twice_turns_it_back_and_keeps_flat_colours() {
-        let flat = [9, 90, 200].repeat(5 * 3);
-        assert_eq!(blur_rows(&blur_rows(&flat, 5, 3, 3), 3, 5, 3), flat);
-
-        // A light left half stays on the left.
-        let row = [vec![255u8; 20], vec![0u8; 20]].concat();
-        let picture = row.repeat(4);
-        let back = blur_rows(&blur_rows(&picture, 40, 4, 1), 4, 40, 1);
-        assert_eq!((back[0], back[39]), (255, 0));
-        assert!(back[19] > back[20] && back[20] > 0);
-    }
 }

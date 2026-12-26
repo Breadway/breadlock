@@ -41,7 +41,7 @@ fn load_css(font_family: &str) -> String {
          }}
          .login-date {{ font-size: 13.5px; margin-top: -5px; animation: bg-rise 620ms {SPRING} 200ms both; }}
          .login-avatar {{
-             min-width: 64px; min-height: 64px; margin-top: 44px;
+             min-width: 64px; min-height: 64px; margin-top: 50px;
              border-radius: 32px; font-size: 27px;
              background: @accent; color: @on-accent;
              animation: bg-rise 620ms {SPRING} 260ms both;
@@ -80,11 +80,22 @@ fn load_css(font_family: &str) -> String {
          .login-face:focus-visible, .login-picker > button:focus-visible {{ outline-color: @accent; }}
          .login-picker {{ margin-top: 12px; margin-bottom: 28px; animation: bg-in 620ms ease-out 600ms both; }}
          .login-box .login-picker {{ margin-bottom: 0; }}
-         .login-picker popover > contents {{
-             background: @bg; color: @on-bg; border: none; border-radius: 14px; padding: 6px;
+         popover.login-menu {{ background: transparent; }}
+         popover.login-menu > contents {{
+             min-width: 180px; margin: 8px; padding: 6px;
+             background: @bg; color: @on-bg;
+             border: none; border-radius: 20px;
+             box-shadow: 0 8px 24px alpha(black, 0.35);
          }}
-         .login-picker popover row {{ border-radius: 9px; padding: 7px 11px; font-size: 13px; }}
-         .login-picker popover row:selected {{ background: alpha(@accent, 0.22); color: @on-bg; }}
+         popover.login-menu button {{
+             min-height: 20px; padding: 8px 14px;
+             border: none; border-radius: 14px; box-shadow: none; outline: none;
+             background: transparent; color: @on-bg; font-size: 13.5px; font-weight: normal;
+         }}
+         popover.login-menu button:hover, popover.login-menu button:focus-visible {{
+             background: alpha(@on-bg, 0.1);
+         }}
+         popover.login-menu button image {{ color: @accent; }}
 
          window.leaving .login-date, window.leaving .login-avatar, window.leaving .login-entry,
          window.leaving .login-status, window.leaving .login-picker {{

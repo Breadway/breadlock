@@ -36,7 +36,7 @@ impl Default for Status {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Input {
-    /// How long the red "wrong password" UI stays up. Input is not blocked
+    /// How long it says that the password was wrong. Input is not blocked
     /// during this window; typing or Escape clears it immediately.
     pub fail_timeout_ms: u64,
     /// Hold `Tab` to reveal the typed password as plain characters instead
@@ -49,7 +49,7 @@ pub struct Input {
 impl Default for Input {
     fn default() -> Self {
         Self {
-            fail_timeout_ms: 800,
+            fail_timeout_ms: 4000,
             reveal_hold: false,
         }
     }
@@ -60,11 +60,10 @@ impl Default for Input {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Animation {
-    /// Subtle glow pulse on the password pill every few seconds: proves the
-    /// screen is live, not frozen. Runs only during a short active window of
-    /// each cycle (see `BREATHE_*` in render.rs).
+    /// The avatar breathes while a password is checked. If not, it says so in
+    /// words.
     pub breathe: bool,
-    /// Deepen the dim veil after this many seconds of no keystrokes (0 =
+    /// Darken the screen after this many seconds of no keystrokes (0 =
     /// off). A gentle extra darkening for OLED/burn-in and late-night
     /// comfort; ramps in over a few seconds once the idle threshold hits.
     pub idle_dim_after_secs: u64,
@@ -80,7 +79,10 @@ impl Default for Animation {
 }
 
 pub fn load() -> Config {
-    breadlock_ui::config::load_or_default(&config_path())
+    let path = config_path();
+    let mut config: Config = breadlock_ui::config::load_or_default(&path);
+    config.appearance.or_wallpaper(&path);
+    config
 }
 
 fn config_path() -> PathBuf {
@@ -97,7 +99,7 @@ mod tests {
 
     #[test]
     fn default_config_has_expected_fail_timeout() {
-        assert_eq!(Config::default().input.fail_timeout_ms, 800);
+        assert_eq!(Config::default().input.fail_timeout_ms, 4000);
     }
 
     #[test]

@@ -1,9 +1,8 @@
-//! Lock-screen background: a solid palette color, or a static image scaled
-//! to cover the surface. Live blur-of-desktop (hyprlock-style) is a v2
-//! follow-up (see README); `blur = true` is accepted but only logs a
-//! warning in v1. `ken_burns = true` adds a slow, continuous pan+zoom to
-//! image backgrounds (opt-in: it keeps the background redrawing at a low
-//! frame rate while locked).
+//! Lock-screen background: a solid palette color, or an image scaled to cover
+//! the surface. `blur = true` puts the image out of focus, once, when it is
+//! loaded. `ken_burns = true` adds a slow, continuous pan+zoom to image
+//! backgrounds (opt-in: it keeps the background redrawing at a low frame rate
+//! while locked).
 //!
 //! The renderer is fully software (tiny-skia), so every frame redraws the
 //! whole surface. Rescaling the *source* wallpaper on every frame is
@@ -11,6 +10,7 @@
 //! ~50 ms/frame, choppy at any cadence), so the source is pre-scaled once
 //! per output size into a cache and each frame is a translate-only blit.
 
+use breadlock_ui::blur;
 use breadlock_ui::config::{Background as BackgroundConfig, BackgroundMode};
 use std::cell::RefCell;
 use std::f32::consts::TAU;
@@ -239,17 +239,28 @@ fn blit_translate(target: &mut Pixmap, src: &Pixmap, dx: f32, dy: f32, bilinear:
     unsafe { lerp4(sdata, i00, i10, j0, j1, di, wx, wx_inv, wy, wy_inv, dst) };
 }
 
+/// Out of focus, and small.
+fn blurred(picture: Pixmap) -> Pixmap {
+    let size = (picture.width() as usize, picture.height() as usize);
+    let (small, w, h) = blur::shrink(picture.data(), size, 4, blur::WIDTH);
+    let pixels = blur::blur(small, w, h, 4);
+    tiny_skia::IntSize::from_wh(w as u32, h as u32)
+        .and_then(|size| Pixmap::from_vec(pixels, size))
+        .unwrap_or(picture)
+}
+
 impl Background {
+    /// The image as it was loaded, and whether it pans.
+    pub fn image(&self) -> Option<(&Pixmap, bool)> {
+        match self {
+            Background::Color(_) => None,
+            Background::Image(bg) => Some((&bg.source, bg.ken_burns)),
+        }
+    }
+
     pub fn load(cfg: &BackgroundConfig, palette: &breadlock_ui::theme::Palette) -> Self {
         let fallback =
             || Background::Color(breadlock_ui::theme::tiny_skia_color(&palette.background));
-
-        if cfg.blur {
-            tracing::warn!(
-                "background.blur is not implemented yet (planned v2 feature, needs a wlr-screencopy \
-                 capture); showing the configured background unblurred"
-            );
-        }
 
         match cfg.mode {
             BackgroundMode::Color => fallback(),
@@ -260,7 +271,7 @@ impl Background {
                 }
                 match Pixmap::load_png(&cfg.path) {
                     Ok(pixmap) => Background::Image(ImageBg {
-                        source: pixmap,
+                        source: if cfg.blur { blurred(pixmap) } else { pixmap },
                         ken_burns: cfg.ken_burns,
                         cache: RefCell::new(Vec::new()),
                     }),
