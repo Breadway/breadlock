@@ -190,6 +190,15 @@ impl SimpleComponent for App {
         let entry = gtk4::Entry::new();
         entry.add_css_class("login-entry");
         EntryExt::set_alignment(&entry, 0.5);
+        // A centred field puts the cursor in the middle of its placeholder.
+        entry.add_css_class("empty");
+        entry.connect_changed(|entry| {
+            if entry.text().is_empty() {
+                entry.add_css_class("empty");
+            } else {
+                entry.remove_css_class("empty");
+            }
+        });
         entry.set_halign(gtk4::Align::Center);
         // In auto-user mode the entry is only ever the password field, and
         // starts disabled until the opening `CreateSession` brings a prompt.

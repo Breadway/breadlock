@@ -58,6 +58,7 @@ fn load_css(font_family: &str) -> String {
              animation: bg-rise 620ms {SPRING} 320ms both;
          }}
          .login-entry:focus-within {{ outline-color: @accent; }}
+         .login-entry.empty {{ caret-color: transparent; }}
          .login-entry.shake {{ animation: bg-shake 380ms linear; }}
          .login-entry > text {{ background: transparent; font-size: 16px; }}
          .login-entry > text > placeholder {{ color: alpha(@on-bg, 0.6); font-size: 16px; opacity: 1; }}
