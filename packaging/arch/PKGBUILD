@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc="Session locker and greetd greeter for Hyprland / Wayland"
 arch=('x86_64')
 url="https://git.breadway.dev/Breadway/breadlock"
-license=('MIT')
+license=('MIT' 'GPL-3.0-only')
 # Some Rust deps build vendored C/asm into static archives; makepkg's default
 # -flto=auto emits GCC LTO bitcode the Rust (lld) link cannot read, causing
 # undefined-symbol errors. Disable LTO. (Same issue as breadbar/breadbox.)
@@ -18,7 +18,7 @@ optdepends=(
   'upower: battery line on the lock screen'
   'howdy: optional face sign-in (requires the native pam_howdy.so module)'
 )
-makedepends=('rust' 'cargo')
+makedepends=('rust' 'cargo' 'cargo-about')
 backup=('etc/pam.d/breadlock' 'etc/pam.d/breadgreet-face')
 source=("${pkgname}-${pkgver}.tar.gz")
 sha256sums=('SKIP')
@@ -29,6 +29,7 @@ build() {
   # and breadlock-preview dev harnesses, which share the breadlock package
   # but aren't installed.
   cargo build --release --locked --bin breadlock --bin breadgreet
+  cargo about generate --locked --config about.toml --output-file THIRD_PARTY_NOTICES.txt about.hbs
   # Face sign-in PAM modules: the greetd-facing selector and the marker that
   # proves the nested matcher actually matched.
   for module in breadgreet_face breadgreet_marker; do
@@ -59,4 +60,6 @@ package() {
   install -Dm755 pam_breadgreet_face.so "${pkgdir}/usr/lib/security/pam_breadgreet_face.so"
   install -Dm755 pam_breadgreet_marker.so "${pkgdir}/usr/lib/security/pam_breadgreet_marker.so"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 GPL-3.0-only.txt "${pkgdir}/usr/share/licenses/${pkgname}/GPL-3.0-only.txt"
+  install -Dm644 THIRD_PARTY_NOTICES.txt "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.txt"
 }

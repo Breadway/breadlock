@@ -147,4 +147,25 @@ lock the session while it is unlocked, or to ack already-unlocked.
 
 ## License
 
-MIT
+The source code in this repository is licensed under the MIT License; see
+[LICENSE](LICENSE).
+
+The `breadgreet` binary links the `greetd_ipc` crate 0.10.3, which is licensed
+under `GPL-3.0-only`. Because of that dependency, compiled `breadgreet`
+binaries are distributed under the GNU General Public License, version 3 only
+(GPL-3.0-only). The full licence text is in
+[GPL-3.0-only.txt](GPL-3.0-only.txt) and is installed with the Arch package at
+`/usr/share/licenses/breadlock/GPL-3.0-only.txt`. The `breadlock` binary does
+not depend on `greetd_ipc` and remains MIT licensed, as does the source code.
+
+Replacing `greetd_ipc` to restore an MIT-only `breadgreet` binary would mean
+reimplementing its small request/response codec and error types
+(`CreateSession`, `PostAuthMessageResponse`, `StartSession`,
+`CancelSession` over the Unix socket at `$GREETD_SOCK`) in
+`breadgreet/src/greetd/client.rs`. The crate is only used for that wire
+protocol, so the change is a few hundred lines plus the existing mock-server
+tests.
+
+Third-party components and their licences are listed in
+[THIRD_PARTY.md](THIRD_PARTY.md).
+
